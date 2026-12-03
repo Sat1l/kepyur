@@ -24,7 +24,10 @@ void Radio::reset_analog() {
   _combiner.reset();
 }
 
-// Watch at 40 MS/s with the chip's AGC, or 20 MS/s after a fallback (watch_fault). Both on a 40 MHz channel: at
+// Watch at 20 MS/s with the chip's AGC: the same picture as at 40 (the BW20 RX filter is +-10 MHz either way) for
+// half the samples, and a bank has 390 us to be shipped in instead of 185, which no host has missed (at 40 a phone
+// drawing by GPU was late 50 times a minute, 2026-12-03). 40 MS/s is the debug rate (set_watch_rate), with its
+// fallback to 20 (watch_fault). Both on a 40 MHz channel: at
 // 20 MHz width the OFDM CCA/AGC froze the LA in 120-sample runs (wifi-sdr RxSettings::wide).
 int Radio::begin_watch_analog() {
   _snr_psd.reset();
@@ -69,7 +72,8 @@ void Radio::unpack(const Bank &b, std::vector<cf> &out, std::vector<cf> *out_b) 
 // A stream restart during a watch. At 40 MS/s, three of them within 5 s (rules.h FaultWindow) switch the watch to
 // 20 MS/s for the rest of the session (same picture: the BW20 RX filter is +-10 MHz either way); true when it
 // did (the bank in hand is from the old stream). A link that cannot carry 40 MS/s restarts every 0.2-0.3 s
-// (Chrome's WebUSB: ~14k transfers/s against the 24.4k needed); a healthy one runs minutes without one.
+// (Chrome's WebUSB: ~14k transfers/s against the 24.4k needed); a healthy one runs minutes without one. (Only
+// with the debug rate now: a watch is at 20 MS/s unless asked otherwise.)
 bool Radio::watch_fault(double hz) {
   {
     const int64_t t = now_ms();
@@ -324,14 +328,15 @@ void Radio::tick_analog() {
 
 void Radio::log_status_analog() {
   KP_LOGI("status: watch %.1f MHz, antennas %d (a %.0f b %.0f dB), cpu demod %.0f%% decode %.0f%%, dropped usb "
-          "%llu decode %llu, restarts %llu, "
+          "%llu decode %llu, restarts %llu, late banks %llu, missing packets %llu, "
           "reopens %llu, gain retries %u, %s %s lock %.2f fps %.0f, acq %llu lost %llu rephase %llu, cpu time: demod %.0f%% "
           "decode %.0f%%, usb gaps 2/5/8 ms: %llu/%llu/%llu, latency usb queue %.1f demod %.1f decode queue %.1f "
           "decode %.1f field %.1f display %.1f screen %.1f = %.1f ms", _watch_hz / 1e6, _ants.load(), _ant_snr[0],
           _ant_snr[1], _load * 100, _dload * 100,
           (unsigned long long)_dropped.load(), (unsigned long long)_ddropped.load(),
-          (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_reopens.load(),
-          _rx ? _rx->status().gain_retries : 0u, _vstats.std_name, _vstats.colour ? "colour" : "grey", _vstats.lock_recent, _fps,
+          (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)(_rx ? _rx->status().late_banks : 0),
+          (unsigned long long)(_rx ? _rx->status().missing_packets : 0),
+          (unsigned long long)_reopens.load(), _rx ? _rx->status().gain_retries : 0u, _vstats.std_name, _vstats.colour ? "colour" : "grey", _vstats.lock_recent, _fps,
           (unsigned long long)_vstats.acquisitions, (unsigned long long)_vstats.losses,
           (unsigned long long)_vstats.rephases, _cpu * 100, _dcpu * 100,
           (unsigned long long)_usb_gaps[0].load(), (unsigned long long)_usb_gaps[1].load(),

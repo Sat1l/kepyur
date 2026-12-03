@@ -69,8 +69,8 @@ Settings and the readout.
 - **Keys:** `C` the channel list, `S` stats, `F` full screen, `Esc` closes. Move the mouse over the picture for
   Tune, Stats and Settings.
 - **HDZero needs a fast enough computer** and a steady USB 3 link at 40 MS/s. If yours can't keep up, the
-  picture stutters and the readout and edges say so (dropped frames, "USB link unstable"). Analog drops to
-  20 MS/s by itself on a host whose USB faults at 40.
+  picture stutters and the readout and edges say so (dropped frames, "USB link unstable"). Analog is watched at
+  20 MS/s, which leaves the link twice the time.
 
 - **Windows:** swap the adapter's driver for WinUSB once with [Zadig](https://zadig.akeo.ie/) (Options → List All
   Devices → the adapter, e.g. "802.11ac NIC" with USB ID 2357 0115 → WinUSB → Replace Driver). The page walks

@@ -679,7 +679,7 @@ uint32_t Radio::osd(hdz::Osd &out) {
 
 void Radio::log_status_hdz() {
   KP_LOGI("status: watch %.1f MHz, antennas %d%s, cpu resample %.0f%% resample b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, dropped "
-          "usb %llu front end %llu equalize %llu decode %llu, restarts %llu, reopens %llu, gain retries %u, re-pins %llu, %s carrier %.0f Hz "
+          "usb %llu front end %llu equalize %llu decode %llu, restarts %llu, late banks %llu, missing packets %llu, reopens %llu, gain retries %u, re-pins %llu, %s carrier %.0f Hz "
           "clock %.1f ppm evm %.1f dB, frames %llu dropped %llu, fps %.0f, gain %.0f dB level %.0f (a %.0f b %.0f), cpu time: "
           "resample %.0f%% b %.0f%% front end %.0f%% equalize %.0f%% decode %.0f%%, usb gaps 2/5/8 ms: %llu/%llu/%llu, "
           "latency usb queue %.1f resample %.1f front end %.1f equalize %.1f decode queue %.1f decode %.1f frame %.1f "
@@ -688,8 +688,9 @@ void Radio::log_status_hdz() {
           _load * 100, _load_b * 100, _fload * 100, _eload * 100, _hdload * 100,
           (unsigned long long)_dropped.load(), (unsigned long long)_fdropped.load(),
           (unsigned long long)_edropped.load(), (unsigned long long)_ddropped.load(),
-          (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)_reopens.load(),
-          _rx ? _rx->status().gain_retries : 0u, (unsigned long long)_repins.load(),
+          (unsigned long long)(_rx ? _rx->status().restarts : 0), (unsigned long long)(_rx ? _rx->status().late_banks : 0),
+          (unsigned long long)(_rx ? _rx->status().missing_packets : 0),
+          (unsigned long long)_reopens.load(), _rx ? _rx->status().gain_retries : 0u, (unsigned long long)_repins.load(),
           _vstat.locked ? "locked" : "searching", _vstat.carrier_hz, _vstat.clock_ppm, _vstat.evm_db,
           (unsigned long long)_vstat.frames, (unsigned long long)_vstat.dropped, _hfps, _gain_now, _level_rms, _level_a, _level_b,
           _cpu * 100, _cpu_b * 100, _fcpu * 100, _ecpu * 100, _hdcpu * 100, (unsigned long long)_usb_gaps[0].load(),

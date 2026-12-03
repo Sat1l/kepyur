@@ -70,7 +70,7 @@
           </div>
           {#if debug}
             <div class="row">
-              <div class="col"><div class="head"><b>Analog watch rate</b></div><p>From the next watch. 40 MS/s is the default.</p></div>
+              <div class="col"><div class="head"><b>Analog watch rate</b></div><p>From the next watch. 20 MS/s is the default.</p></div>
               <div class="btns"><Button label="40 MS/s" small onclick={() => app.command('watchrate 1')} />
                 <Button label="20 MS/s" small onclick={() => app.command('watchrate 2')} /></div>
             </div>

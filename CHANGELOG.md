@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- **Fewer stutters with HDZero on phones.** With the low-latency picture the stream from the adapter restarted
+  20 to 40 times a minute on one phone, each a 0.2 s freeze. A block of samples that arrives late or with a
+  part missing is now used as it is, the missing part blank, instead of starting the stream over.
+
+- **Analog is watched at 20 MS/s from the start.** The picture is the same as at 40 (the adapter's filter passes
+  the same 20 MHz either way) for half the data: less work for the phone and a steadier USB link. Before, a
+  watch began at 40 and fell back to 20 only after the link had faulted three times.
+
+- **Starts on the last channel.** Opening the app goes straight back to the channel last watched instead of
+  waiting on the start panel for a tap on Last used. The panel is a swipe in from the right edge away.
+
 - **Lower latency on phones.** The picture is drawn straight to the screen, and each part of it as soon as it
   is received instead of once the whole frame has arrived. By the app's own readout on one phone, analog went
   from 17 to 8 ms and HDZero from 21 to 10 ms; the top of the picture gains the most, the bottom nothing. A
@@ -9,8 +20,8 @@
   straight to the screen show whole frames as before. On the Quest the picture is handed to the headset part
   by part as well; how much sooner the headset shows it has not been measured.
 
-- **Web version: the phone app in the browser.** HDZero (with its OSD) as well as analog, watched at
-  40 MS/s, both antennas (Combine or Best), the NTSC colour filter, the channel panel and manual tune with
+- **Web version: the phone app in the browser.** HDZero (with its OSD, at 40 MS/s) as well as analog,
+  both antennas (Combine or Best), the NTSC colour filter, the channel panel and manual tune with
   recent channels, Settings, the readout, warning stripes, stats, and the video view kept on an unplug (a
   replug returns to the channel). It works offline once opened and can be installed as an app. Keys: `C`
   channels, `S` stats, `F` full screen, `Esc` closes. Not yet tried on hardware: HDZero in the browser, and

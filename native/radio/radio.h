@@ -71,7 +71,7 @@ public:
   void idle();
   // End a scan now: watch what it has found so far (as when it finishes), else idle. No-op outside a scan.
   void stop_scan();
-  // Debug, analog: the rate watch uses (1 = 40 MS/s, the default; 2 = 20 MS/s); takes effect on the next
+  // Debug, analog: the rate watch uses (2 = 20 MS/s, the default; 1 = 40 MS/s); takes effect on the next
   // watch(). Also clears a 20 MS/s fallback. HDZero is always watched at 40 MS/s.
   void set_watch_rate(int rate_sel);
   // Gain from the next tune on. >= kGainAuto (the default): each system's own way, analog the chip's AGC,
@@ -277,7 +277,7 @@ private:
   void scan_analog_done();
   void unpack(const Bank &b, std::vector<cf> &out, std::vector<cf> *out_b = nullptr);
 
-  int _watch_rate = 1;
+  int _watch_rate = 2;
   bool _fallback = false;  // 40 MS/s kept faulting during a watch: watch at 20 MS/s until open() / set_watch_rate()
   bool _comb = false;
   bool _watch_comb = false;  // _comb as of the current watch (DSP thread only)

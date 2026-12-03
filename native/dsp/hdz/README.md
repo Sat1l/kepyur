@@ -791,6 +791,61 @@ a cheaper Combine. Power is also a poor judge there: in the frames only A decode
 47 of 67. Not done: a change the equalizer is told of (its window restarted at the change), which would let it
 switch freely without the damage. Known limit: an antenna that reads above 20 dB and still decodes badly is kept.
 
+## Late banks on a phone (2026-12-03)
+
+vivo X200 Pro, T4U, R2, two antennas, 40 MS/s. With the picture drawn by the GPU (the front buffer, or any GL
+draw: single buffer, auto refresh, `glFinish` and the swap each made no difference, nor the front end's pin) the
+stream restarted 20–40 times a minute on `deadline: bank N ended 185–260 us after due`; with the CPU copy into
+the compositor's queue, 0–2. The chip ships a bank in 163 µs and starts on time; for 0.5–1 ms the phone's USB
+host takes the data 5–15 µs a bank slower, then one bank 25–140 µs slower. Why GPU work does that is not known
+(the kernel is not readable); the limit, 184.8 µs = the 204.8 µs period less wifi-sdr's 20 µs guard, has no room
+for it.
+
+What the limit guards (measured with a compare of each bank against the one two before, same memory): a bank
+that ends late is whole, but while the chip still ships from a bank the ADC has re-entered, half to two thirds
+of the ADC's samples are not written, so the bank two later keeps samples 409.6 µs old over the first
+(end − limit) of its time.
+
+90 s legs, whole frames, a fresh app start each (`logs/20261203-192454-hdz-front-buffer-ab/`, `runs.sh`,
+`report.sh`):
+
+| | restarts | late banks let through | unwritten samples | fps |
+|---|---|---|---|---|
+| limit as it was | 28, 39, 31 | – | 0 | 54, 53, 59 |
+| + 98 µs (`StreamCfg::late_ok_us`) | 2, 5 (one leg lost to an adapter jam) | 62, 53 | 27 861, 16 236 | 59, 59 |
+| + 98 µs, guard 4 µs | 0, 0, 1 | 34, 24, 72 | 9 649, 9 545, 26 178 | 60, 60, 60 |
+| CPU copy, limit as it was | 2, 0 | – | 0 | 58, 60 |
+
+So wifi-sdr ships 40 MS/s with a 4 µs guard and lets a late bank through: a stretch of at most about 1600 partly
+old samples instead of a 200 ms restart (190–200 ms without a bank, by the front end's own count). Frames
+dropped by the decoder were 1.1–1.8 % in every row, the CPU copy's included.
+
+In the app's own mode (front buffer, strips, a plain start; `verify.sh`) that build still restarted 9 and 8 times
+in 150 s, with 131 late banks let through each time, 60 fps but for two status lines, readout 10–11 ms. With the
+chip's stamps in the fault text: 14 of the 17 were `framing: … part 3 len 168`, the trailer where the fourth data
+packet should be, and every one of the 7 looked at was a bank still being shipped 26–91 µs after the ADC was back
+in it, in 6 of them the bank after a very slow one (216–298 µs), the trailer coming 86–179 µs after the third
+packet: the chip took its time over the chunk and nothing arrived. The other 3 were banks 100–115 µs past the
+ADC's return, over the 98 µs then allowed (the late bank's own bound: three chunk times at the wire's speed).
+
+Since then the stream does not restart for any of these (`StreamCfg::late_ok_us`, `lapped_ok`; the Receiver sets
+them for continuous 40 MS/s on the 8822B):
+
+- a bank up to 200 µs late is handed on as it is (past 98 µs some of its samples may be out of place);
+- a bank whose last data packets did not come is handed on with those chunks as zeros (51 µs each);
+- a bank later than that is handed on as zeros, up to 250 in a row (51 ms). The chip ships one bank a period by
+  its clock however late it is, so the count of banks stays true to the time and the stream is in step again
+  once it has caught up, about 40 µs a bank. More than 250 in a row is a link that cannot carry the rate: a
+  fault as before, so a caller's lower rate still comes.
+
+The status lines count them (`late banks N, missing packets N`, the second in chunks), and a fault's text carries
+the timing of the 12 banks before it. Analog is now watched at 20 MS/s from the start (the same picture, and a
+bank has 390 µs instead of 185; on this phone it always ended there after three restarts anyway). What still restarts:
+the jam (no packet at all), more than 250 banks too late in a row. **Not run on hardware yet in this form.** Not
+done: telling the decoder which samples are old or zeros; the Quest, the PC and the web with this guard; a long
+run; shipping the ring in four or eight parts instead of two, which would leave 225–317 µs of room instead of
+about 40 and make all of the above unnecessary for slowdowns of this size.
+
 ## How the front end works
 
 - `Resampler`: mix the carrier to 0 Hz (an oscillator table, rebuilt from the exact phase every 4096 inputs),

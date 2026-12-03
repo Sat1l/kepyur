@@ -39,8 +39,9 @@ import kotlin.math.abs
 
 /**
  * kepyur: one screen. The 4:3 video fills it; over it, signal edges, static, a status pill and the readout.
- * Start-up and errors show a status card. The channel panel docks on the right: held open while nothing is
- * watched (Last used, Scan, Tune manually, Settings), and it slides away on a pick. A tap on the picture shows or hides
+ * Start-up and errors show a status card, then the last channel watched comes back by itself. The channel panel
+ * docks on the right: held open while nothing is watched (Last used, Scan, Tune manually, Settings), and it slides
+ * away on a pick. A tap on the picture shows or hides
  * Tune / Stats / Settings; a swipe in from the right edge brings the panel back. Unplugging while watching
  * keeps the video view (last frame, red edges, "Adapter unplugged"); a replug returns to the last channel.
  *
@@ -274,8 +275,9 @@ open class MainActivity : Activity() {
                     else -> {
                         setState(AppState.RUNNING)
                         startWork()
-                        // a replug mid-flight: back to the channel, not the start panel
-                        if (flying && mode != "usbtest") prefs.last?.let { pick(it) }
+                        // the radio is up (an app start, a replug): back to the last channel; the start panel
+                        // is for when nothing was ever watched
+                        if (mode != "usbtest") prefs.last?.let { pick(it) }
                     }
                 }
             }
