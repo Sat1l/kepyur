@@ -124,7 +124,7 @@ int replay(const Args &a) {
   hdz::AntennaPrep prep;
   std::vector<int16_t> buf(2 * a.chunk), buf_b(in_b ? 2 * a.chunk : 0);
   std::vector<uint8_t> padded(hdz::STREAM);
-  const auto on_cells = [&](const uint8_t *cells, size_t n) {
+  const auto on_cells = [&](const uint8_t *cells, size_t n, int, int) {
     std::memcpy(padded.data(), cells, n);
     std::memset(padded.data() + n, 0, hdz::STREAM - n);
     if (std::fwrite(padded.data(), 1, padded.size(), bits) != padded.size()) die("cannot write ", a.bits);

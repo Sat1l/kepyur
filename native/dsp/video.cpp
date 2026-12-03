@@ -99,6 +99,8 @@ public:
     set_std(o.std_force == 2 ? kPal : kNtsc);
   }
 
+  void set_strips(bool on) { strips = on; }
+
   DecoderStats stats() const {
     DecoderStats s;
     s.acquiring = acquiring;
@@ -313,6 +315,8 @@ private:
   size_t acq_n = 0;
   bool acquiring = true;
   std::vector<uint8_t> fieldA, fieldB, frame;
+  bool strips = false, field_strips = false;  // FrontEnd::set_strips; the field being drawn goes out in strips
+  int part_k = 0, drawn_k = 0;                // of it: rows already out, rows drawn
   bool haveA = false, haveB = false;
   int cur_field = -1;
   int64_t field_line0 = 0;
@@ -390,6 +394,7 @@ private:
     acq_n = 0;
     lines = lines_locked = 0;
     cur_field = -1;
+    field_strips = false;
     haveA = haveB = false;
     recent_n = recent_locked = recent_pos = 0;
     line_start = -1;
@@ -774,6 +779,24 @@ private:
       const auto q = [](float z) { return static_cast<uint32_t>(static_cast<int>(std::min(std::max(z * 255.f, 0.f), 255.f))); };
       out[x] = 0xff000000u | q(y + 2.032f * u) << 16 | q(y - 0.395f * u - 0.581f * v) << 8 | q(y + 1.140f * v);  // bytes R, G, B, X
     }
+    if (field_strips) {
+      drawn_k = static_cast<int>(k) + 1;
+      if (drawn_k - part_k >= kStripRows || drawn_k == std_->active) put_part(drawn_k);
+    }
+  }
+
+  // Strips: rows [part_k, k1) of the field being drawn into the frame, each twice, and the frame out with those new
+  void put_part(int k1) {
+    if (k1 <= part_k) return;
+    const size_t rowb = static_cast<size_t>(o.width) * 4;
+    const uint8_t *f = (cur_field == 0 ? fieldA : fieldB).data();
+    for (int r = part_k; r < k1; r++) {
+      std::memcpy(frame.data() + (2 * r) * rowb, f + r * rowb, rowb);
+      std::memcpy(frame.data() + (2 * r + 1) * rowb, f + r * rowb, rowb);
+    }
+    const int y0 = 2 * part_k;
+    part_k = k1;
+    if (sink) sink(Frame{frame.data(), o.width, 2 * std_->active, std_, y0, 2 * k1});
   }
 
   float ring_mean(double from, double to) {
@@ -813,11 +836,13 @@ private:
       double ph = (static_cast<double>(line_longrun_start) - line_start) / T;
       ph -= std::floor(ph + 0.25);  // -> [-0.25, 0.75)
       const bool odd = std::fabs(ph) < 0.25;
-      if (cur_field == 0) {
+      if (field_strips) {  // the field went out as it was drawn: what is left of it (one cut short), one frame in the count
+        put_part(drawn_k);
+        frames_out++;
+      } else if (cur_field == 0) {
         haveA = true;
         if (o.fields) emit(fieldA, fieldA);
-      }
-      if (cur_field == 1) {
+      } else if (cur_field == 1) {
         haveB = true;
         if (o.fields) emit(fieldB, fieldB);
       }
@@ -826,6 +851,8 @@ private:
         haveA = haveB = false;
       }
       cur_field = odd ? 0 : 1;
+      field_strips = strips && o.fields;
+      part_k = drawn_k = 0;
       field_line0 = static_cast<int64_t>(line_idx);
       fields_seen++;
       if (odd) haveB = false;  // a frame is A then B
@@ -906,6 +933,7 @@ void FrontEnd::set_shift(double s) {
 }
 
 DecoderStats FrontEnd::stats() const { return _dec->stats(); }
+void FrontEnd::set_strips(bool on) { _dec->set_strips(on); }
 
 namespace {
 // branch-free atan2 (same polynomial as fast_atan2) so the discriminator loop vectorises

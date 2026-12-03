@@ -82,6 +82,14 @@ public:
   // Analog: NTSC chroma comb (DecoderOpts::comb), taken at the next watch(): fewer rainbows on fine detail and
   // OSD text, ~60 % more decode CPU. Off by default.
   void set_comb(bool on);
+  // Low latency: the picture goes to the FrameSink in strips as it is decoded (Frame::y0, y1: analog 32 field
+  // lines at a time, FrontEnd::set_strips; HDZero kHdzStripRows picture rows), from the next field or frame on.
+  // For a sink that puts a strip on the screen at once: through a queue that shows every picture in turn it only costs.
+  void set_strips(bool on) { _strips = on; }
+  // HDZero: how many picture rows a strip has, from the next frame on. kHdzStripRows unless said: 80 lines, 1.9 ms
+  // of picture, 9 strips a frame.
+  static constexpr int kHdzStripRows = 10;
+  void set_hdz_strip_rows(int rows) { _hdz_rows = rows; }
   // What a watch does with the adapter's two antennas, from the next watch on (the scan listens on A).
   // One (the default): antenna A. Combine: both combined (analog: added in phase, dsp/combine.h; HDZero: carrier
   // by carrier), through fades one antenna does not ride out, for more CPU. Best: one at a time, the better one
@@ -100,7 +108,8 @@ public:
   //   decode_q its samples waiting for the decode thread                         (measured)
   //   decode   from there to the frame going to the FrameSink                    (measured)
   //   field    the picture's mean age when its field is complete: the field's last line is new, its first
-  //            most of a field old (from the standard's line counts, not measured: NTSC 7.9, PAL 9.4)
+  //            most of a field old (from the standard's line counts, not measured: NTSC 7.9, PAL 9.4); in strips
+  //            (set_strips) half a strip: 1.0
   // HDZero, of the bank whose symbols completed the frame:
   //   usb_q     waiting for the DSP thread                                       (measured)
   //   resample  through unpack and the resampler(s), to the front end's queue    (measured)
@@ -108,13 +117,19 @@ public:
   //   equalize  waiting there and through the equalizer, to the decode queue     (measured)
   //   decode_q, decode  as analog                                                (measured)
   //   frame    the picture's mean age when its frame is complete: half a frame, and the symbols the equalizer
-  //            waits for after a frame's last before it finishes that one (from the decoder's constants: 8.9)
+  //            waits for after a frame's last before it finishes that one (from the decoder's constants: 8.6); in
+  //            strips (set_strips) half a strip and those symbols: 1.5 (the Quest's larger strips: 2.2)
   // Both:
   //   display  what the FrameSink's owner reports with note_display (the app: until the frame is posted to
-  //            the screen's queue); 0 if it does not
-  // Not in it: the camera and the transmitter, the adapter and USB before a bank arrives (a bank is 0.2 ms),
-  // the screen after the post.
+  //            the screen's queue; with front-buffer drawing: until it is drawn in the buffer the display shows);
+  //            0 if it does not
+  //   screen   from there to the display lighting it, as note_screen has it (the app, front-buffer drawing: half
+  //            a refresh, the mean wait for the scan to pass a line; a Quest layer: half a refresh and the
+  //            runtime's lead; estimates); 0, and not in "latency", where it is not known (the phone
+  //            compositor's queue)
+  // Not in it: the camera and the transmitter, the adapter and USB before a bank arrives (a bank is 0.2 ms).
   void note_display(double ms) { _display_ms = static_cast<float>(ms); }
+  void note_screen(double ms) { _screen_ms = static_cast<float>(ms); }
   // For the UI (polled). "watch" (while watching) has the same keys for both systems; the rest is each
   // system's own detail under its own names. watch.locked means a picture is coming: the decoder is locked and
   // delivered frames in the last second ("video".locked is the decoder's own flag, which HDZero's front end
@@ -213,7 +228,10 @@ private:
 
   std::thread _dsp;
   std::atomic<bool> _stop{false};
+  std::atomic<bool> _strips{false};   // set_strips
+  std::atomic<int> _hdz_rows{kHdzStripRows};  // set_hdz_strip_rows
   std::atomic<float> _display_ms{0};  // note_display
+  std::atomic<float> _screen_ms{0};   // note_screen
   // The system whose frames go to the sink (a Kind), -1 while nothing is watched: a frame still on its way
   // through the pipeline of the watch before is not shown as this one's.
   std::atomic<int> _live{-1};
@@ -328,7 +346,8 @@ private:
   void frontend_loop();
   void equalize_loop();
   void decode_hdz_loop();
-  void on_cells(const uint8_t *cells, size_t n);  // equalizer thread: one frame's picture stream -> decode queue
+  // equalizer thread: a frame's picture stream so far, its rows row0 <= r < row1 new (all of them, or a strip) -> decode queue
+  void on_cells(const uint8_t *cells, size_t n, int row0, int row1);
   void scan_hdz(Bank &b);
   void scan_hdz_done();
 
@@ -374,12 +393,13 @@ private:
   double _eload = 0;  // under _m
   Stamps _eq_ts{};    // equalizer thread: the batch in hand's
 
-  // decode thread (and the helper it starts): picture streams from the equalizer, one per frame
+  // decode thread (and the helper it starts): picture streams from the equalizer, one per frame, or per strip of it
   struct HFrame {
     std::vector<uint8_t> cells;
     Stamps ts;
+    int row0, row1;  // the picture rows to decode of it
   };
-  static constexpr size_t kDecodeQueue = 4;
+  static constexpr size_t kDecodeQueue = 4;  // frames (in strips: as many rows)
   std::thread _hdecoder;
   std::mutex _hdqm;
   std::condition_variable _hdqcv;

@@ -27,7 +27,7 @@ int main(int argc, char **argv) {
   std::deque<Block> q;
   std::vector<hdz::EqIn> out;
   std::vector<std::vector<hdz::EqIn>> spare;
-  const hdz::FrontEnd::FrameFn none = [](const uint8_t *, size_t) {};
+  const hdz::FrontEnd::FrameFn none = [](const uint8_t *, size_t, int, int) {};
   double now = 0, busy = 0, slow_ms = 0, worst = 0, eq_busy = 0;
   size_t next = 0, drops = 0, depth = 0, done = 0, slow = 0;
   bool eof = false;

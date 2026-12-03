@@ -207,16 +207,19 @@ are in the status (`"latency"`) and in the log's `status:` line:
 | demod | unpack, combine, demod of that bank | measured |
 | decode queue | its samples waiting for the decode thread (up to 26 ms when that thread is behind) | measured |
 | decode | from there to the finished frame | measured |
-| field | a field is shown when it is complete: its last line is new, its first most of a field old; the mean | from the standard: NTSC 7.9 ms, PAL 9.4 ms |
+| field | a field is shown when it is complete: its last line is new, its first most of a field old; the mean | from the standard: NTSC 7.9 ms, PAL 9.4 ms; 1.0 ms where the phone draws straight into the display's buffer: the field then goes up in strips of 32 lines as they are decoded (Settings → Video → Low latency, on by default); the same on the Quest, where every strip is posted to the picture's layer as it comes, the whole picture each time (485 posts a second, never over 0.7 ms for a buffer: the layer keeps the newest) |
 | display | copying the frame and posting it to the screen's queue | measured (the app; 0 in `kp_live`) |
 
 Not in it: the camera and VTX, the adapter and USB before a bank arrives (a bank is 0.2 ms long), the screen after
 the post (its compositor and refresh). `kp_sim` on this PC: 0.01 + 0.05 + 0.01 + 0.08 + 7.9 = 8.1 ms.
 
 HDZero is measured the same way, with its own stages: usb queue, resample, front end, equalize (each from the
-queue before it to the queue after), decode queue, decode, and `frame` in place of `field`: half a frame plus the
-15 symbols the equalizer waits for after a frame's last, 8.9 ms from the decoder's constants. `kp_sim` on this PC,
-one antenna: 0.0 + 0.1 + 0.0 + 0.1 + 0.0 + 1.3 + 8.9 = 10.3 ms. Not measured on a phone or a Quest yet. The
+queue before it to the queue after), decode queue, decode, and `frame` in place of `field`: half the 409 symbols
+a frame's picture takes (the 17 before them are its header) plus the 15 symbols the equalizer waits for after a
+frame's last, 8.6 ms from the decoder's constants (1.5 ms where the phone draws straight into the display's
+buffer: the frame then goes up in strips of 10 picture rows, 80 lines; 2.2 ms on the Quest, in strips of 18 rows,
+larger because the whole picture is posted to the layer with each). `kp_sim` on this PC,
+one antenna: 0.0 + 0.1 + 0.0 + 0.1 + 0.0 + 1.3 + 8.6 = 10.0 ms. Not measured on a phone or a Quest yet. The
 status's `watch.latency_ms` is the total for whichever system is watched.
 
 ## Two antennas

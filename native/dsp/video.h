@@ -30,6 +30,7 @@ struct Frame {
   const uint8_t *data;
   int width, height;  // 720 x 480 (NTSC) / 720 x 576 (PAL)
   const VideoStd *std;
+  int y0 = 0, y1 = height;  // the lines new since the frame before: all of them, or a strip (FrontEnd::set_strips)
 };
 using FrameSink = std::function<void(const Frame &)>;
 
@@ -46,6 +47,9 @@ struct DecoderStats {
   float burst_err = 0;                    // mean burst phase error (rad)
   const char *std_name = "?";
 };
+
+// Field lines in a strip (FrontEnd::set_strips): ~2 ms of picture, 8 strips a field NTSC, 9 PAL
+constexpr int kStripRows = 32;
 
 struct DecoderOpts {
   int width = 720;
@@ -66,6 +70,10 @@ public:
   ~FrontEnd();
   void set_shift(double shift_hz);  // carrier offset from the stream centre (Hz) to bring to 0
   double shift() const { return _shift; }
+  // Low latency: each field goes out in strips, frames with about kStripRows of its lines new (Frame::y0, y1)
+  // as soon as they are drawn, instead of whole once it has ended. Frame::data is the whole picture either way.
+  // From the next field on; only with DecoderOpts::fields. The decode side's thread.
+  void set_strips(bool on);
   void feed(const cf *x, size_t n);  // demod + decode
   // The two halves, for running them on two threads: demod() -> discriminator output (MHz at fs_demod),
   // decode() -> frames. Each half is single-threaded.

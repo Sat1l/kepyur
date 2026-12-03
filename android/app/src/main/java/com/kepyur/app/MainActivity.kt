@@ -102,6 +102,7 @@ open class MainActivity : Activity() {
         mode = intent?.getStringExtra("mode") ?: "normal"
         Native.init(getExternalFilesDir(null)!!.absolutePath + "/kepyur.log")
         Native.setComb(prefs.comb)  // the native Radio lives for the whole process
+        Native.setStrips(prefs.strips)
         Native.setDiversity(diversityMode())
         Native.log("start, mode=$mode, ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE}")
         buildUi()
@@ -133,8 +134,20 @@ open class MainActivity : Activity() {
      *  --es scan analog|hdz|both          scan for those systems
      *  --ef watch 5769 --es kind analog|hdz   tune there and decode it as that system (default analog), found or not
      *  --ei pin 1|0|-1                    HDZero: Native.setPin
+     *  --ez front false|true              the picture through the compositor's queue, or the front buffer (default)
+     *  --ez strips false|true             on the front buffer or a Quest layer: each field or frame whole, or in strips (until the
+     *                                     setting, Video > Low latency, is next changed or the app restarted)
      *  (gain 999: each system's own way again, the default; < 0: the chip's AGC) */
     private fun debugExtras(i: Intent) {
+        if (i.hasExtra("front")) {
+            front = i.getBooleanExtra("front", true)
+            videoView?.holder?.surface?.takeIf { it.isValid }?.let { Native.setSurface(it, front) }
+            Native.log("debug: front buffer $front")
+        }
+        if (i.hasExtra("strips")) {
+            Native.setStrips(i.getBooleanExtra("strips", true))
+            Native.log("debug: strips ${i.getBooleanExtra("strips", true)}")
+        }
         if (i.hasExtra("pin")) {
             Native.setPin(i.getIntExtra("pin", -1))
             Native.log("debug: pin ${i.getIntExtra("pin", -1)}")
@@ -416,6 +429,7 @@ open class MainActivity : Activity() {
         val locked = s.optJSONObject("watch")?.optBoolean("locked") ?: (s.optJSONObject("video")?.optBoolean("locked") ?: false)
         watchingHz = if (m == "watch") s.optDouble("watch_hz") else watchingHz
         if (m == "watch") watchingKind = if (s.optString("watch_kind") == "hdzero") Native.HDZERO else Native.ANALOG
+        pace(rs)
         // HDZero's OSD (the screen is kept through a lost lock, so it is hidden then)
         osd.visibility = if (m == "watch" && watchingKind == Native.HDZERO && locked && !unplugged) View.VISIBLE else View.INVISIBLE
         // a changed channel (scan end, Stop, a pick) is a new tune: no "Signal lost" for it
@@ -561,12 +575,36 @@ open class MainActivity : Activity() {
     internal open fun showRoot(root: FrameLayout) = setContentView(root)
 
     /** The picture's view: a SurfaceView the radio draws into. */
-    internal open fun makeVideo(): View = SurfaceView(this).apply {
-        holder.addCallback(object : SurfaceHolder.Callback {
-            override fun surfaceCreated(h: SurfaceHolder) = Native.setSurface(h.surface)
-            override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) = Native.setSurface(h.surface)
-            override fun surfaceDestroyed(h: SurfaceHolder) = Native.setSurface(null)
-        })
+    internal open fun makeVideo(): View {
+        return SurfaceView(this).also { videoView = it }.apply {
+            holder.addCallback(object : SurfaceHolder.Callback {
+                override fun surfaceCreated(h: SurfaceHolder) = Native.setSurface(h.surface, front)
+                override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) = Native.setSurface(h.surface, front)
+                override fun surfaceDestroyed(h: SurfaceHolder) = Native.setSurface(null, front)
+            })
+        }
+    }
+
+    // The display's refresh follows the video as the Quest's does (quest/refresh_rate.hpp: a whole multiple of the
+    // measured fps, a new rate taken after 3 s), asked as this window's mode. Battery Saver, heat and the phone's own
+    // refresh setting still come first: a hot vivo V2413 holds 90 Hz whatever is asked.
+    private var shownHz = 0f               // last told to the screen (Native.setRefresh)
+    private var videoView: SurfaceView? = null   // null: no phone picture (the Quest asks its headset, QuestXr)
+    private var front = true               // debug (--ez front false): through the compositor's queue
+
+    /** Each status: the display's mode for the video, and its actual rate for the latency's "screen" stage. */
+    private fun pace(rs: RadioStatus) {
+        if (videoView == null) return
+        @Suppress("DEPRECATION") val d = windowManager.defaultDisplay
+        val now = d.mode
+        val modes = d.supportedModes.filter { it.physicalWidth == now.physicalWidth && it.physicalHeight == now.physicalHeight }
+        val fps = videoFps(rs)
+        val hz = Native.refreshFor(modes.map { it.refreshRate }.toFloatArray(), fps)
+        modes.firstOrNull { it.refreshRate == hz }?.let { m ->
+            window.attributes = window.attributes.apply { preferredDisplayModeId = m.modeId }
+            Native.log("display: holding mode ${m.modeId} ($hz Hz) for the video's $fps fps")
+        }
+        if (d.refreshRate != shownHz) { shownHz = d.refreshRate; Native.setRefresh(shownHz) }
     }
 
     internal fun newPanel(ctx: Context) = ChannelPanel(ctx, { p -> pick(Tuned(p.mhz * 1e6, p.kind)) }, { scanFor(it) }, { Native.stopScan() },
@@ -602,6 +640,7 @@ open class MainActivity : Activity() {
         when (key) {
             "comb" -> { Native.setComb(prefs.comb); Native.log("settings: comb ${prefs.comb}") }
             "diversity" -> { Native.setDiversity(diversityMode()); Native.log("settings: diversity ${prefs.diversity}") }
+            "strips" -> { Native.setStrips(prefs.strips); Native.log("settings: strips ${prefs.strips}") }  // (from the next field or frame)
         }
         // the decoder is rebuilt by a new watch; the readout follows prefs on the next poll
         // (watchingHz outlives the watch: only a watch in the last status is rebuilt)

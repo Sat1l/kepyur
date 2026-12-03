@@ -215,8 +215,8 @@ void push_resampled(const char *rec) {
   std::fclose(f);
   std::vector<std::vector<uint8_t>> a, b;
   hdz::FrontEnd fa(OFFSET), fb(OFFSET);
-  const hdz::FrontEnd::FrameFn to_a = [&](const uint8_t *c, size_t n) { a.emplace_back(c, c + n); };
-  const hdz::FrontEnd::FrameFn to_b = [&](const uint8_t *c, size_t n) { b.emplace_back(c, c + n); };
+  const hdz::FrontEnd::FrameFn to_a = [&](const uint8_t *c, size_t n, int, int) { a.emplace_back(c, c + n); };
+  const hdz::FrontEnd::FrameFn to_b = [&](const uint8_t *c, size_t n, int, int) { b.emplace_back(c, c + n); };
   for (size_t at = 0; at < PAIRS; at += CHUNK) fa.push(&iq[2 * at], std::min(CHUNK, PAIRS - at), to_a);
   hdz::Resampler rs(OFFSET);
   std::vector<cf> y(CHUNK * 27 / 40 + 2);
@@ -229,7 +229,7 @@ void push_resampled(const char *rec) {
   // and its two halves apart (two threads in the radio): push_sync's symbols through equalize, the same again
   std::vector<std::vector<uint8_t>> c;
   hdz::FrontEnd fc(OFFSET);
-  const hdz::FrontEnd::FrameFn to_c = [&](const uint8_t *p, size_t n) { c.emplace_back(p, p + n); };
+  const hdz::FrontEnd::FrameFn to_c = [&](const uint8_t *p, size_t n, int, int) { c.emplace_back(p, p + n); };
   hdz::Resampler rc(OFFSET);
   std::vector<hdz::EqIn> syms;
   std::vector<std::vector<hdz::EqIn>> spare;
@@ -248,6 +248,53 @@ void push_resampled(const char *rec) {
 }
 
 }  // namespace
+
+// Strips (FrontEnd::set_strips): a frame's picture rows come ten at a time, with the symbol that completes them,
+// and decoded strip by strip from the cells that came with them they are the picture the whole frame gives.
+void strips(const char *rec) {
+  constexpr size_t PAIRS = 20000000, CHUNK = 4096, ROW = hdz::UNITS * hdz::UNIT;  // (cells in a picture row)
+  FILE *f = std::fopen(rec, "rb");
+  assert(f);
+  std::vector<int16_t> iq(2 * PAIRS);
+  assert(std::fread(iq.data(), 4, PAIRS, f) == PAIRS);
+  std::fclose(f);
+  std::vector<std::vector<uint8_t>> whole, built;
+  std::vector<uint8_t> one(size_t(hdz::W) * hdz::H * 4), pic(one.size());
+  const hdz::FrontEnd::FrameFn to_whole = [&](const uint8_t *c, size_t n, int row0, int row1) {
+    assert(row0 == 0 && row1 == hdz::ROWS);  // without strips: every frame at once
+    hdz::decode_frame(c, n, one.data());
+    whole.push_back(one);
+  };
+  hdz::FrontEnd fa(OFFSET);
+  for (size_t at = 0; at < PAIRS; at += CHUNK) fa.push(&iq[2 * at], std::min(CHUNK, PAIRS - at), to_whole);
+  // strips throughout, ten rows at a time and thirty (the Quest posts a whole picture for each: fewer, larger);
+  // then switched on and off every 3.8 ms as Settings' Low latency can be, anywhere in a frame: off, what is left of
+  // the frame comes with its last symbol; on, the rows there so far come at once
+  struct Case { int rows; bool toggle; };
+  for (const Case k : {Case{10, false}, Case{30, false}, Case{10, true}}) {
+    int next = 0;
+    size_t calls = 0;
+    built.clear();
+    const hdz::FrontEnd::FrameFn to_built = [&](const uint8_t *c, size_t n, int row0, int row1) {
+      assert(row0 == next && row1 > row0 && row1 <= hdz::ROWS);
+      // before the frame's last: a strip's rows, all their cells there, and out before another symbol (under 900 cells) came
+      if (row1 < hdz::ROWS) assert(n >= row1 * ROW && (k.toggle ? row1 - row0 >= k.rows : row1 - row0 == k.rows && n < row1 * ROW + 900));
+      hdz::decode_rows(c, n, pic.data(), row0, row1);
+      calls++;
+      next = row1 < hdz::ROWS ? row1 : 0;
+      if (!next) built.push_back(pic);
+    };
+    hdz::FrontEnd fb(OFFSET);
+    for (size_t at = 0, i = 0; at < PAIRS; at += CHUNK, i++) {
+      fb.set_strips(!k.toggle || i / 37 % 2 == 0 ? k.rows : 0);
+      fb.push(&iq[2 * at], std::min(CHUNK, PAIRS - at), to_built);
+    }
+    std::printf("strips of %d rows%s: %zu frames in %zu strips, %zu whole\n", k.rows, k.toggle ? ", switched on and off" : "", built.size(), calls, whole.size());
+    const size_t each = hdz::ROWS / k.rows;  // strips in a frame
+    assert(whole.size() >= 25 && (k.toggle ? calls > 3 * whole.size() && calls < 8 * whole.size() : calls == each * whole.size()));
+    assert(built == whole && fb.status().frames == fa.status().frames && fb.status().dropped == fa.status().dropped);
+  }
+}
 
 // on_cells_ captures `this`: a copied or moved Decoder would call into the old one (use after free)
 static_assert(!std::is_copy_constructible_v<hdz::Decoder> && !std::is_move_constructible_v<hdz::Decoder> &&
@@ -428,6 +475,7 @@ int main(int argc, char **argv) {
   datalink();
   if (argc > 1) decoder_no_alloc(argv[1]);
   if (argc > 1) push_resampled(argv[1]);
+  if (argc > 1) strips(argv[1]);
   std::puts("unit ok");
   return 0;
 }

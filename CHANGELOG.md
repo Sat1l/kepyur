@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Lower latency on phones.** The picture is drawn straight to the screen, and each part of it as soon as it
+  is received instead of once the whole frame has arrived. By the app's own readout on one phone, analog went
+  from 17 to 8 ms and HDZero from 21 to 10 ms; the top of the picture gains the most, the bottom nothing. A
+  seam can show across fast motion: Settings → Video → Low latency turns it off. Phones that cannot draw
+  straight to the screen show whole frames as before. On the Quest the picture is handed to the headset part
+  by part as well; how much sooner the headset shows it has not been measured.
+
 - **Web version: the phone app in the browser.** HDZero (with its OSD) as well as analog, watched at
   40 MS/s, both antennas (Combine or Best), the NTSC colour filter, the channel panel and manual tune with
   recent channels, Settings, the readout, warning stripes, stats, and the video view kept on an unplug (a

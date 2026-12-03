@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <vector>
 
 #include "log.h"
@@ -63,6 +64,8 @@ struct XrScreen::Impl {
     std::atomic<bool> view_passthrough{false}, menu_request{false};
     std::atomic<float> view_size{40}, view_distance{1};
     std::atomic<int> video_fps{0};
+    std::atomic<float> screen_ms{0};
+    float lead_ms = 0;   // the XR thread's: wait frame to lit, smoothed
     // The left hand (XR_EXT_hand_tracking), for the gesture that opens the menu window.
     PFN_xrCreateHandTrackerEXT create_hand = nullptr;
     PFN_xrLocateHandJointsEXT locate_hand = nullptr;
@@ -316,6 +319,7 @@ jobject XrScreen::picture_surface() const { return d_->picture_surface; }
 jobject XrScreen::overlay_surface() const { return d_->overlay_surface; }
 
 void XrScreen::follow_video(int fps) { d_->video_fps = fps; }
+float XrScreen::screen_ms() const { return d_->screen_ms; }
 
 void XrScreen::set_view(bool passthrough, float size_deg, float distance_m) {
     d_->view_passthrough = passthrough;
@@ -415,6 +419,19 @@ bool XrScreen::frame() {
     XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
     XrFrameState fs{XR_TYPE_FRAME_STATE};
     if (!ok(xrWaitFrame(d.session, &wi, &fs), "wait frame")) return false;
+    // The "screen" stage: half a refresh, the mean wait for the runtime to take the newest picture, then as long
+    // as the runtime says a frame begun now takes to be lit (Meta's XrTime is CLOCK_MONOTONIC).
+    // shortcut: at most 5.7 ms too long at 120 Hz if the compositor takes the picture later than our frame
+    // does (not known), time it with a camera if the figure has to be exact
+    timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    const float period_ms = float(fs.predictedDisplayPeriod) * 1e-6f;
+    const float lead_ms = float(double(fs.predictedDisplayTime - (int64_t(now.tv_sec) * 1000000000 + now.tv_nsec)) * 1e-6);
+    if (period_ms > 0) {
+        const float lead = lead_ms > 0 && lead_ms < 100 ? lead_ms : period_ms;   // no sense in it (another clock): one refresh
+        d.lead_ms = d.lead_ms > 0 ? d.lead_ms + 0.1f * (lead - d.lead_ms) : lead;
+        d.screen_ms = period_ms / 2 + d.lead_ms;
+    }
     XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
     if (!ok(xrBeginFrame(d.session, &bi), "begin frame")) return false;
 
@@ -482,8 +499,9 @@ bool XrScreen::frame() {
     ei.layerCount = count;
     ei.layers = layers;
     if (++d.frames % 360 == 1)
-        LOG("xr: frame %llu, rendered %llu, layers %u, picture %.0f° at %.1f m", (unsigned long long)d.frames,
-            (unsigned long long)d.rendered, count, double(d.view_size), double(distance));
+        LOG("xr: frame %llu, rendered %llu, layers %u, picture %.0f° at %.1f m, %.2f Hz, lit %.1f ms after the wait",
+            (unsigned long long)d.frames, (unsigned long long)d.rendered, count, double(d.view_size), double(distance),
+            period_ms > 0 ? double(1000 / period_ms) : 0.0, double(lead_ms));
     return ok(xrEndFrame(d.session, &ei), "end frame");
 }
 

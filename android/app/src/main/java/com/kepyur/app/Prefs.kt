@@ -15,6 +15,10 @@ class Prefs(ctx: Context) {
     var comb: Boolean
         get() = p.getBoolean("comb", false)
         set(v) = p.edit().putBoolean("comb", v).apply()
+    /** Low latency: the picture in strips as it is decoded, where the phone draws straight to the screen */
+    var strips: Boolean
+        get() = p.getBoolean("strips", true)
+        set(v) = p.edit().putBoolean("strips", v).apply()
     /** "combine" | "best": what a watch does with the adapter's two antennas */
     var diversity: String
         get() = diversityFrom(p.getString("diversity", null), if (p.contains("antennas2")) p.getBoolean("antennas2", true) else null)

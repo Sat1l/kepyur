@@ -23,7 +23,7 @@ static double first_frame_after(const char *rec, unsigned seed) {
   std::mt19937 rng(seed);
   std::uniform_int_distribution<int> keep_len(10, 40), drop_len(1, 20);
   double t = 0, first = -1;
-  const hdz::FrontEnd::FrameFn on = [&](const uint8_t *, size_t) {
+  const hdz::FrontEnd::FrameFn on = [&](const uint8_t *, size_t, int, int) {
     if (t >= TO && first < 0) first = t - TO;
   };
   int left = 0;

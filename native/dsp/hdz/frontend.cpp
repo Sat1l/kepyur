@@ -238,7 +238,7 @@ void FrontEnd::push_resampled(const cf *y, size_t n, const FrameFn &on_frame, co
 }
 
 void FrontEnd::push_sync(const cf *y, size_t n, std::vector<EqIn> &out, const cf *y_b) {
-  static const FrameFn none = [](const uint8_t *, size_t) {};
+  static const FrameFn none = [](const uint8_t *, size_t, int, int) {};
   eq_out_ = &out;
   push_resampled(y, n, none, y_b);
   eq_out_ = nullptr;
@@ -575,12 +575,13 @@ void FrontEnd::equalize_in(const EqIn &in, const FrameFn &on_frame) {
   if (!then.in || then.sym != s) return;  // its band was lost on the way (equalize_gap)
   const SecondIn sec{then.in->band_b, in.h2r_b, in.h2i_b, in.noise};
   const double t0 = now();
-  const bool done = equalize_symbol(s, then.in->band, in.ph, in.h2r, in.h2i, in.cnt, in.ants == 2 ? &sec : nullptr);
+  const int rows = equalize_symbol(s, then.in->band, in.ph, in.h2r, in.h2i, in.cnt, in.ants == 2 ? &sec : nullptr);
   prof_.equalize += now() - t0;
-  if (done) on_frame(cells_.data(), n_cells_);
+  if (rows) on_frame(cells_.data(), n_cells_, row_out_, rows);
+  if (rows) row_out_ = rows;
 }
 
-bool FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt, const SecondIn *sec) {
+int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt, const SecondIn *sec) {
   // the channel's gains once per pilot cycle (GAIN_EVERY): the window's sums gain and lose one pilot in 8 per comb
   // carrier over a cycle, and working the gains out was over half the equalizer's time
   const bool fresh = !gain_ok_ || s % GAIN_EVERY == 0;
@@ -715,8 +716,9 @@ bool FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *
     in_frame_ = true, have_start_ = true;
     frame_start_ = start;
     n_cells_ = 0;
+    row_out_ = 0;
   }
-  if (!in_frame_ || s < frame_start_ + 17) return false;
+  if (!in_frame_ || s < frame_start_ + 17) return 0;
   frame_syms_++, frame_bad_ += err > BAD_SYM * na;
   if (picture) {
     // decisions (ofdm.decide) as the four stream bits of thumb.stream_bits, XORed with the pattern, for every
@@ -735,14 +737,19 @@ bool FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *
     for (size_t i = 0; i < n; i++) cells_[n_cells_ + i] = c[at[i]];
     n_cells_ += n;
   }
-  if (s != frame_start_ + FRAME - 1) return false;
+  if (s != frame_start_ + FRAME - 1) {
+    // strips: the rows whose cells are all here, once there are enough of them. Not of a frame started without a
+    // header: whether that one is a picture is known at its end only (below)
+    const int rows = int(n_cells_ / (UNITS * UNIT));
+    return strip_rows_ > 0 && !frame_sched_ && rows - row_out_ >= strip_rows_ ? rows : 0;
+  }
   in_frame_ = false;
   if (frame_sched_ && 2 * frame_bad_ > frame_syms_) {  // started without a header and mostly noise (an input too strong
     dropped_++;                                         // gives whole frames of it): the last picture stays instead
-    return false;
+    return 0;
   }
   frames_++;
-  return true;
+  return ROWS;
 }
 
 Status FrontEnd::status() const {

@@ -57,7 +57,7 @@ std::string jstr(const std::string &s) {
 
 Radio::Radio(FrameSink frames) : _frames(std::move(frames)) {
 #if KP_HDZ
-  _on_cells = [this](const uint8_t *c, size_t n) { on_cells(c, n); };
+  _on_cells = [this](const uint8_t *c, size_t n, int row0, int row1) { on_cells(c, n, row0, row1); };
 #endif
 }
 

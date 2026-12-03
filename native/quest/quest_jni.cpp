@@ -12,6 +12,8 @@
 
 #define LOG(...) __android_log_print(ANDROID_LOG_INFO, "kepyur", __VA_ARGS__)
 
+void kepyur_layer_screen(float ms);   // kepyur_jni.cpp: the picture layer's "screen" latency stage
+
 namespace {
 JavaVM* g_vm = nullptr;
 jobject g_activity = nullptr;   // global ref, the XR thread's
@@ -46,8 +48,10 @@ void run() {
             }
             call(env, "onXrSurfaces", "(Landroid/view/Surface;Landroid/view/Surface;)V", screen.picture_surface(),
                  screen.overlay_surface());
-            while (!g_stop && screen.frame())
+            while (!g_stop && screen.frame()) {
+                kepyur_layer_screen(screen.screen_ms());
                 if (screen.take_menu()) call(env, "onXrMenu", "()V");
+            }
             std::lock_guard<std::mutex> l(g_m);
             g_screen = nullptr;
         } else {

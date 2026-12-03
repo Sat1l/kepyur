@@ -1,6 +1,7 @@
 // From kestrel-gnd (platform/quest), by its author; licensed GPL-2.0 here as part of Kepyur.
 #pragma once
-// The Quest's refresh for the video's rate (the goggles' Screen Mode Auto).
+// The display refresh for the video's rate (the goggles' Screen Mode Auto): the Quest's (xr_screen), and the phone's
+// window mode (kepyur_jni Native.refreshFor).
 #include <algorithm>
 #include <cmath>
 #include <vector>
