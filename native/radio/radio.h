@@ -46,7 +46,7 @@ enum class Diversity { One, Combine, Best };
 class Radio {
 public:
   using Clock = std::chrono::steady_clock;
-  // Frames of both systems: analog 720 x 480 / 576 with its standard, HDZero 960 x 720 with std = nullptr.
+  // Frames of both systems: analog 720 x 484 / 576 with its standard, HDZero 960 x 720 with std = nullptr.
   explicit Radio(FrameSink frames);
   ~Radio();
   Radio(const Radio &) = delete;
@@ -79,11 +79,11 @@ public:
   // equaliser). 0 .. 49: fixed, dB, both systems. < 0: the chip's AGC for both (debug).
   static constexpr double kGainAuto = 999, kGainStart = 12;
   void set_gain(double db);
-  // Analog: NTSC chroma comb (DecoderOpts::comb), taken at the next watch(): fewer rainbows on fine detail and
-  // OSD text, ~60 % more decode CPU. Off by default.
+  // Analog: the comb filter (PictureOpts::comb: one 3-line comb over whole lines, NTSC and PAL), taken at the next
+  // watch(): fine detail kept, no rainbow fringes on it or on OSD text, for more decode CPU. Off by default.
   void set_comb(bool on);
   // Low latency: the picture goes to the FrameSink in strips as it is decoded (Frame::y0, y1: analog 32 field
-  // lines at a time, FrontEnd::set_strips; HDZero kHdzStripRows picture rows), from the next field or frame on.
+  // lines at a time, PictureOpts::strips; HDZero kHdzStripRows picture rows), from the next field or frame on.
   // For a sink that puts a strip on the screen at once: through a queue that shows every picture in turn it only costs.
   void set_strips(bool on) { _strips = on; }
   // HDZero: how many picture rows a strip has, from the next frame on. kHdzStripRows unless said: 80 lines, 1.9 ms
@@ -280,7 +280,7 @@ private:
   int _watch_rate = 2;
   bool _fallback = false;  // 40 MS/s kept faulting during a watch: watch at 20 MS/s until open() / set_watch_rate()
   bool _comb = false;
-  bool _watch_comb = false;  // _comb as of the current watch (DSP thread only)
+  std::atomic<bool> _watch_comb{false};  // _comb as of the current watch (set by the DSP thread, read by decode)
   float _ant_snr[2] = {};    // each antenna's carrier over noise as the combiner sees it, dB
   // decode thread: watch mode runs demod on the DSP thread and the video decoder here (two cores)
   struct DBlock {

@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Analog keeps its picture on a weak signal.** Where the picture used to tear, drop fields and go to
+  "no signal", it now stays in place and gets snowy instead: the line and field timing are held through
+  noise and short dropouts (up to 5 s, then it searches again), and a narrower channel filter comes in by
+  itself while the signal is noisy. On a bench recording with noise added the old decoder showed 150 of 297
+  pictures at 4 dB carrier-to-noise and lost lock three times; this one shows all of them and loses none.
+  The decoder work is [fpvDROID](https://github.com/Auburn/fpvDROID)'s, brought back into kepyur. Not yet
+  flown.
+- **Colour filter for PAL too.** Settings → Video → Colour filter (was NTSC colour filter) is fpvDROID's comb
+  filter over whole lines, which works on both standards.
+- **The NTSC picture is 720 × 484** (was 480) and a little wider on both standards: the whole camera picture and
+  the outer OSD characters, which were cut by about a third.
+
 - **Fewer stutters with HDZero on phones.** With the low-latency picture the stream from the adapter restarted
   20 to 40 times a minute on one phone, each a 0.2 s freeze. A block of samples that arrives late or with a
   part missing is now used as it is, the missing part blank, instead of starting the stream over.

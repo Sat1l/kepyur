@@ -2,12 +2,15 @@
 // or .sigmf-data + .sigmf-meta) and print lock numbers. The bench for lock robustness.
 //
 //   kp_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--cnr DB] [--frames] [--woven] [--comb] [-v]
+//       [--no-levels] [--no-flywheel] [--no-hold] [--no-coast] [--no-filter]
+//       the last five: what the decoder does to keep a weak signal's picture, each off to see the others by
+//       themselves (DecoderOpts)
 //   kp_replay REC.cs16 --b REC-b.cs16 [--only-b] [--select] [--skew N]
 //       the second antenna's recording beside it (kepyur's own two-antenna recordings): both are combined
 //       (dsp/combine.h) and decoded. --only-b: antenna B alone, to compare. --select: the cleaner antenna alone
 //       instead of the two combined (Diversity: Best). --skew: samples B leads A, instead of the built-in value;
 //       what the recording itself shows is printed first.
-//   kp_replay REC.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -i -
+//   kp_replay REC.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x484 -i -
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -37,6 +40,7 @@ int main(int argc, char **argv) {
   double offset = NAN, start = 0, seconds = 0, cnr = 0, fs = 40e6, mix = 0;
   bool frames = false, woven = false, as20 = false, comb = false, only_b = false, select = false;
   int skew = -1;
+  DecoderOpts o;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
     auto v = [&] { return i + 1 < argc ? argv[++i] : (std::fprintf(stderr, "missing value\n"), std::exit(2), ""); };
@@ -50,6 +54,11 @@ int main(int argc, char **argv) {
     else if (k == "--frames") frames = true;
     else if (k == "--woven") woven = true;
     else if (k == "--comb") comb = true;
+    else if (k == "--no-levels") o.follow_levels = false;
+    else if (k == "--no-flywheel") o.flywheel = false;
+    else if (k == "--no-hold") o.hold = false;
+    else if (k == "--no-coast") o.coast = false;
+    else if (k == "--no-filter") o.channel_filter = false;
     else if (k == "--b") file_b = v();
     else if (k == "--only-b") only_b = true;
     else if (k == "--select") select = true;
@@ -57,7 +66,8 @@ int main(int argc, char **argv) {
     else if (k == "-v") set_log_debug(true);
     else if (k[0] != '-') file = k;
     else {
-      std::fprintf(stderr, "usage: kp_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--cnr DB] [--frames] [--woven] [--comb] [-v]\n");
+      std::fprintf(stderr, "usage: kp_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--cnr DB] [--frames] [--woven] [--comb] [-v]\n"
+                           "       [--no-levels] [--no-flywheel] [--no-hold] [--no-coast] [--no-filter]\n");
       return 2;
     }
   }
@@ -197,15 +207,15 @@ int main(int argc, char **argv) {
     return o;
   };
   const double fs_dec = as20 ? fs / 2 : fs;
-  DecoderOpts o;
   o.fields = !woven;
-  o.comb = comb;
+  PictureOpts pic;
+  pic.comb = comb;
   int fw = 0, fh = 0;
   FrontEnd fe(fs_dec, offset, [&](const Frame &fr) {
     fw = fr.width;
     fh = fr.height;
     if (frames) std::fwrite(fr.data, 1, static_cast<size_t>(fr.width) * fr.height * 4, stdout);
-  }, o);
+  }, o, pic);
   std::mt19937 rng(1);
   std::normal_distribution<float> nd(0.f, 1.f);
   float noise_sd = 0;
@@ -246,18 +256,18 @@ int main(int argc, char **argv) {
     t_combine += std::chrono::duration<double>(ta - tc).count();
     fe.demod(x.data(), nn, dbuf);
     const auto tb = std::chrono::steady_clock::now();
-    fe.decode(dbuf.data(), dbuf.size());
+    fe.decode(dbuf);
     t_demod += std::chrono::duration<double>(tb - ta).count();
     t_decode += std::chrono::duration<double>(std::chrono::steady_clock::now() - tb).count();
     done += n;
     if (done >= next_report) {
       next_report += static_cast<size_t>(fs);
       const auto s = fe.stats();
-      std::fprintf(stderr, "t=%5.1fs %s %s lock(recent) %.2f lines %llu/%llu fields %llu frames +%llu acq %llu lost %llu tip %.2f blank %.2f colour %s (burst err %.2f)\n",
+      std::fprintf(stderr, "t=%5.1fs %s %s lock(recent) %.2f lines %llu/%llu fields %llu frames +%llu acq %llu lost %llu tip %.2f blank %.2f sync snr %.1f filter %.0f MHz%s colour %s (burst err %.2f)\n",
                    done / fs, s.acquiring ? "ACQ " : "LOCK", s.std_name, s.lock_recent, (unsigned long long)s.lines_locked,
                    (unsigned long long)s.lines, (unsigned long long)s.fields, (unsigned long long)(s.frames - last_frames),
-                   (unsigned long long)s.acquisitions, (unsigned long long)s.losses, s.tip, s.blank,
-                   s.colour ? "on" : "off", s.burst_err);
+                   (unsigned long long)s.acquisitions, (unsigned long long)s.losses, s.tip, s.blank, s.sync_snr, s.filter_mhz,
+                   s.holding ? " held" : "", s.colour ? "on" : "off", s.burst_err);
       if (both) std::fprintf(stderr, "         antennas: a %.1f dB, b %.1f dB\n", combiner.snr_db(0), combiner.snr_db(1));
       last_frames = s.frames;
     }
@@ -265,9 +275,12 @@ int main(int argc, char **argv) {
   const double dt = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   const auto s = fe.stats();
   std::fprintf(stderr, "done: %.2f s of IQ in %.2f s (%.1fx realtime), offset %+.3f MHz, frames %llu (%dx%d), "
-               "acquisitions %llu, losses %llu, lines locked %.1f%%\n",
+               "acquisitions %llu, losses %llu, re-phases %llu, level jumps %llu, fields coasted %llu put right %llu, holds %llu, "
+               "filter changes %llu, lines locked %.1f%%\n",
                done / fs, dt, done / fs / dt, offset / 1e6, (unsigned long long)s.frames, fw, fh,
-               (unsigned long long)s.acquisitions, (unsigned long long)s.losses,
+               (unsigned long long)s.acquisitions, (unsigned long long)s.losses, (unsigned long long)s.rephases,
+               (unsigned long long)s.level_jumps, (unsigned long long)s.fields_coasted, (unsigned long long)s.starts_put_right,
+               (unsigned long long)s.holds, (unsigned long long)s.filter_changes,
                s.lines ? 100.0 * s.lines_locked / s.lines : 0.0);
   if (both && select) std::fprintf(stderr, "select: %lu switches (%.0f a second)\n", combiner.switches(), combiner.switches() / (done / fs));
   std::fprintf(stderr, "cpu per second of IQ: combine %.0f ms, demod %.0f ms, decode %.0f ms\n",

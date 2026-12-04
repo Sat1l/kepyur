@@ -89,6 +89,9 @@ Settings and the readout.
 
 How it works, how to build it, and the measurements behind it are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
+The analog decoder's weak-signal work and comb filter are [fpvDROID](https://github.com/Auburn/fpvDROID)'s, a fork of
+kepyur; its picture processing came from [Play RX](https://github.com/scerstt/PlayRX).
+
 Kepyur stands on [wifi-sdr](https://github.com/snokvist/wifi-sdr) and [devourer](https://github.com/OpenIPC/devourer),
 which turn the adapter's Wi-Fi chip into a software-defined radio.
 

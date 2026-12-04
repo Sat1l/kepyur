@@ -38,7 +38,8 @@ adb: `scripts/phone.sh scan analog|hdz|both`, `scripts/phone.sh tune 5769 hdz`.
 
 ## Layout
 
-- `native/dsp/` — analog video decoder (FM discriminator, sync, fields), spectrum + pilot finding. No hardware.
+- `native/dsp/` — analog video decoder (`demod.cpp` the FM discriminator, `video.cpp` sync and fields, the rest
+  its modules: see "Weak signal" below), spectrum + pilot finding. No hardware.
 - `native/dsp/hdz/` — HDZero decoder (resampler, OFDM front end, equalizer, block decoder, data link / OSD).
 - `native/radio/` — the adapter (wifi-sdr `Receiver`) + a DSP thread: scan, watch, stream test. `radio.cpp` is
   what both systems share, `watch_analog.cpp` and `watch_hdz.cpp` each system's pipeline, `rules.cpp` the list
@@ -128,14 +129,72 @@ shorter path. The cause is not confirmed: what was measured and ruled out is in
 ```sh
 build/desktop/kp_replay rec/demo.cs16            # lock numbers
 build/desktop/kp_replay rec/r4.cs16 --cnr 8      # with noise added (CNR in an 18 MHz channel)
-build/desktop/kp_replay rec/r4.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -i -
+build/desktop/kp_replay rec/r4.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x484 -i -
 KP_SIM_FILE=rec/r4.cs16 build/desktop/kp_sim --scan   # scan -> watch without hardware
-build/desktop/kp_live --scan analog --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
+build/desktop/kp_live --scan analog --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x484 -framerate 60 -fflags nobuffer -i -
 build/desktop/kp_live --watch 5658 --kind hdz --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -fflags nobuffer -i -
 ```
 
 Measured on bench recordings (R4 NTSC VTX on the bench): 96.5 % of lines locked, no lock losses
-over 10 s; the picture holds to about 5 dB CNR (it gets snowy, it doesn't drop).
+over 10 s.
+
+## Weak signal
+
+Since 2026-12-04 the analog decoder is [fpvDROID](https://github.com/Auburn/fpvDROID)'s (GPL-2.0, a fork of
+kepyur; its picture processing came from [Play RX](https://github.com/scerstt/PlayRX)), taken at its `707d023`.
+What it does to keep a picture, each a `DecoderOpts` flag that `kp_replay` turns off to see the others by
+themselves:
+
+- `--no-hold`: the line grid held by the fold of many lines when single hsyncs are no longer found
+  (`line_hold.h`, `fold.h`; the status line says `held` and counts `holds`), such a signal acquired by that
+  fold (`acquire.h`) and its fields found by their half lines (`vert_sync.h`).
+- `--no-flywheel`: a field begun where the fields before say when its vertical sync is not found
+  (`field_rhythm.h`, `fields coasted`).
+- `--no-coast`: through a dropout the lines and fields run on for as long as the lock had lasted, 5 s at most,
+  instead of the lock being given up after half a second. The screen shows snow for that long.
+- `--no-filter`: a low-pass 7 to 13 MHz wide ahead of the discriminator while the sync is noisy
+  (`channel_filter.h`; the status line has `sync snr` and `filter N MHz`), and what it takes of the colour
+  given back (`filter_colour.h`).
+- `--no-levels`: the sync levels follow a transmitter whose signal jumps or slides with the picture's
+  brightness (`sync_levels.h`).
+
+The picture is 720 x 484 (NTSC) / 720 x 576, BT.601's line with a sliver either side (`video_std.h`). The comb
+filter (`Radio::set_comb`, Settings' Colour filter) is the whole-line separator (`line_separator.h`), NTSC and
+PAL. `PictureOpts::smooth_lines` came with it and has no setting. A held signal counts as locked for the app
+(`watch.locked`, and `video.holding` beside it).
+
+Old decoder → this one, frames shown / lock losses / lines that found their hsync, noise added with `--cnr`:
+
+| recording | CNR | before | now |
+|---|---|---|---|
+| `r4`, 3 s (175 frames) | 8 dB | 173 / 0 / 95.9 % | 175 / 0 / 96.6 % |
+| | 6 dB | 151 / 0 / 91.0 % | 175 / 0 / 96.4 % |
+| | 4 dB | 50 / 0 / 73.0 % | 176 / 0 / 95.1 % |
+| | 3 dB | 9 / 1 / 0 % | 175 / 0 / 91.3 % |
+| | 2 dB | 0 / 11 / 0 % | 175 / 0 / 84.9 % |
+| `ab-still` antenna A, 5 s (297 frames) | 8 dB | 233 / 2 / 0 % | 296 / 0 / 92.5 % |
+| | 4 dB | 150 / 3 / 0 % | 297 / 0 / 82.2 % |
+| `ab-still` both combined | 4 dB | 262 / 1 / 0 % | 296 / 0 / 95.6 % |
+| `ab-still` Best | 4 dB | 224 / 1 / 0 % | 297 / 0 / 91.7 % |
+
+A frame counted is a picture in its place, not a clean one: at 2 to 3 dB it is mostly snow. With `--no-filter`
+the lines locked are the old decoder's (84.1 % at 5 dB on `r4`) and the frames are all still there: the filter
+is what finds the hsyncs, the hold and the flywheel what keeps the fields. Not measured: a real weak signal,
+a flight, a PAL recording (the tests' PAL is synthetic).
+
+Not fpvDROID's as it was: the front end keeps kepyur's hand-vectorised DC sum and halfband, the channel filter is
+four outputs at a time by hand, the luma, colour and sync filters run in one pass a piece ahead of the pulse
+tracking (`picture_filters.cpp`, rings twice as long: `rings.h`), with the sync path's low-pass in the picture
+filters' spare lane and its median without branches. For that the comb filter is taken when the decoder is made
+(fpvDROID switches it while decoding). Same lock counters as fpvDROID's code on eleven replays; picture bytes
+0.001 to 0.02 % apart, the comb filter's on a clean signal 4.8 % (by one level), and 6.5 % on a signal with
+nothing left of it (sync snr under 2). CPU per second of signal, old → fpvDROID's as it was → now: this PC (GCC) demod 73 → 127 → 73 ms
+and decode 92 → 170 → 130 ms; a phone's mid core (vivo V2413 cpu4, the NDK's Clang, `kp_replay` on
+`bench.cs16`) demod 141 → 194 → 143 and decode 264 → 318 → 263-270. The channel filter, while in, adds 43 ms
+(PC) and 82 ms (that core) to the demod at 40 MS/s. The Quest has not been measured.
+
+Left in fpvDROID: the adapter's DC filter undone (Blind spot repair), tuning beside the channel, the gain picked
+by the app with the chip's frame detector off, its spectrum tab.
 
 ## Speed
 

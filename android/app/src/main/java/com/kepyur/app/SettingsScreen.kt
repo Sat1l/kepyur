@@ -135,8 +135,8 @@ class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, pr
         rowLine(row("Low latency", cpu(), "Each part of the picture goes to the screen as soon as it is received, without waiting for the rest of the frame: " +
             (if (quest) "less delay." else "about 9 ms less delay.") + " A seam can show across fast motion. Uses more CPU.",
             toggle("Low latency", prefs.strips, "strips") { prefs.strips = it }))
-        rowLine(row("NTSC colour filter", cpu(), "Fewer rainbow fringes on fine detail and OSD text. NTSC cameras only. Uses more CPU.",
-            toggle("NTSC colour filter", prefs.comb, "comb") { prefs.comb = it }))
+        rowLine(row("Colour filter", cpu(), "Fewer rainbow fringes on fine detail and OSD text. Uses more CPU.",
+            toggle("Colour filter", prefs.comb, "comb") { prefs.comb = it }))
         val modes = listOf("combine", "best")
         val seg = Segmented(context, listOf("Combine", "Best"), modes.indexOf(prefs.diversity).coerceAtLeast(0), 42f) {
             prefs.diversity = modes[it]; onChanged("diversity")

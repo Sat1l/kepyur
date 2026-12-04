@@ -14,7 +14,7 @@
 //   ... --strips [ROWS]                     the watched picture in strips as it is decoded (Radio::set_strips;
 //                                           ROWS: HDZero's strip size in picture rows, 10 unless given);
 //                                           --frames still writes whole pictures, each put together from its strips
-//   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x480 -framerate 60 -fflags nobuffer -i -
+//   ... --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x484 -framerate 60 -fflags nobuffer -i -
 //                                           (HDZero: 960x720)
 // Status JSON goes to stderr once a second.
 #include <atomic>

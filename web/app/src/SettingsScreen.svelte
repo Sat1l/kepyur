@@ -27,9 +27,9 @@
     {#if page === 0}
       <h2>Video</h2><p class="sub">Settings that cost CPU or add latency say so.</p>
       <div class="row">
-        <div class="col"><div class="head"><b>NTSC colour filter</b><span class="tag"><Icon name="chip" size={12} />More CPU</span></div>
-          <p>Fewer rainbow fringes on fine detail and OSD text. NTSC cameras only. Uses more CPU.</p></div>
-        <Toggle label="NTSC colour filter" checked={app.settings.comb} onchange={(v) => app.setPref('comb', v)} />
+        <div class="col"><div class="head"><b>Colour filter</b><span class="tag"><Icon name="chip" size={12} />More CPU</span></div>
+          <p>Fewer rainbow fringes on fine detail and OSD text. Uses more CPU.</p></div>
+        <Toggle label="Colour filter" checked={app.settings.comb} onchange={(v) => app.setPref('comb', v)} />
       </div>
       <div class="row">
         <div class="col"><div class="head"><b>Diversity</b><span class="tag"><Icon name="chip" size={12} />More CPU</span></div>

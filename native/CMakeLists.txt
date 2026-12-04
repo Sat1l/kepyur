@@ -11,7 +11,8 @@ option(KEPYUR_QUEST "Quest: the OpenXR scene (native/quest)" OFF)
 
 # ---- DSP: no hardware, shared by the app and the desktop tools ----
 # analog
-add_library(kepyur_dsp STATIC dsp/video.cpp dsp/spectrum.cpp dsp/combine.cpp dsp/log.cpp)
+include(dsp/sources.cmake)
+add_library(kepyur_dsp STATIC ${KEPYUR_DSP_SOURCES})
 target_include_directories(kepyur_dsp PUBLIC dsp)
 target_compile_options(kepyur_dsp PRIVATE -O3 -ffast-math -Wall -Wextra)
 if(ANDROID)
@@ -75,6 +76,15 @@ if(NOT ANDROID)
     add_test(NAME strips COMMAND kp_strips_test ${KEPYUR_ROOT}/rec/rec-164411.cs16 20e6 -873024)
     set_tests_properties(strips PROPERTIES LABELS kp)
   endif()
+  # the analog decoder's sync tracking, on signals the tests make themselves, and on a weak signal (fpvDROID's tests;
+  # what the two share: tests/decoder_tests.h)
+  foreach(t decoder weak_signal)
+    add_executable(kp_${t}_tests tests/${t}_tests.cpp)
+    target_link_libraries(kp_${t}_tests PRIVATE kepyur_dsp)
+    target_compile_options(kp_${t}_tests PRIVATE -O2 -Wall -Wextra)
+    add_test(NAME ${t} COMMAND kp_${t}_tests)
+    set_tests_properties(${t} PROPERTIES LABELS kp)
+  endforeach()
   # the radio's rules (no hardware): the list of pilots, what is watched after a scan, USB faults, gain
   add_executable(kp_radio_unit tests/radio_unit.cpp radio/rules.cpp radio/cores.cpp)
   target_include_directories(kp_radio_unit PRIVATE radio)

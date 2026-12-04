@@ -1,4 +1,4 @@
-// kp_strips_test REC.cs16 FS SHIFT_HZ: the analog decoder's strips (FrontEnd::set_strips) on a recording. The
+// kp_strips_test REC.cs16 FS SHIFT_HZ: the analog decoder's strips (PictureOpts::strips) on a recording. The
 // strips of a field, put together, are the frame the decoder gives for that field without them, and the frame
 // each strip comes in already is that picture so far.
 #include <cstdio>
@@ -30,13 +30,14 @@ int main(int argc, char **argv) {
   for (size_t i = 0; i < n; i++) x[i] = cf(raw[2 * i] / 16.f, raw[2 * i + 1] / 16.f);
 
   for (const bool comb : {false, true}) {  // (the comb draws a line one line late)
-    DecoderOpts o;
-    o.comb = comb;
+    const DecoderOpts o;
+    PictureOpts sw;
+    sw.comb = comb;
     std::vector<std::vector<uint8_t>> whole;
     {
       FrontEnd fe(fs, shift, [&](const Frame &fr) {
         whole.emplace_back(fr.data, fr.data + static_cast<size_t>(fr.width) * fr.height * 4);
-      }, o);
+      }, o, sw);
       fe.feed(x.data(), n);
     }
     // strips throughout, then switched on and off every 4.7 ms as Settings' Low latency can be, anywhere in a
@@ -57,10 +58,11 @@ int main(int argc, char **argv) {
           bad += std::memcmp(pic.data(), fr.data, pic.size()) != 0 && !built.empty();  // (before the first whole field: not yet)
           next_y = fr.y1;
           (all ? wholes : strips)++;
-        }, o);
+        }, o, sw);
         const size_t chunk = 4096;  // 0.2 ms, a bank of the adapter's
         for (size_t at = 0, i = 0; at < n; at += chunk, i++) {
-          fe.set_strips(!toggle || i / 23 % 2 == 0);
+          sw.strips = !toggle || i / 23 % 2 == 0;
+          fe.set_picture(sw);
           fe.feed(&x[at], std::min(chunk, n - at));
         }
         fields = fe.stats().frames;
@@ -75,7 +77,7 @@ int main(int argc, char **argv) {
       size_t same = 0;
       for (size_t i = 0; i < built.size() && i < whole.size(); i++) same += built[i] == whole[i];
       CHECK(same == std::min(built.size(), whole.size()), "%zu of %zu fields the same in strips", same, std::min(built.size(), whole.size()));
-      std::printf("ok: comb %d%s: %zu fields, %d strips, %d whole, the same pictures\n", o.comb, toggle ? ", switched on and off" : "", built.size(), strips, wholes);
+      std::printf("ok: comb %d%s: %zu fields, %d strips, %d whole, the same pictures\n", comb, toggle ? ", switched on and off" : "", built.size(), strips, wholes);
     }
   }
   return 0;
