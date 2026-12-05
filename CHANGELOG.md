@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.0.2 — 2026-12-05
+
 - **Analog keeps its picture on a weak signal.** Where the picture used to tear, drop fields and go to
   "no signal", it now stays in place and gets snowy instead: the line and field timing are held through
   noise and short dropouts (up to 5 s, then it searches again), and a narrower channel filter comes in by
