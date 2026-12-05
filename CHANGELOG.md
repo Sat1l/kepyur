@@ -14,6 +14,13 @@
 - **The NTSC picture is 720 × 484** (was 480) and a little wider on both standards: the whole camera picture and
   the outer OSD characters, which were cut by about a third.
 
+- **HDZero keeps its picture on a weak signal.** The picture used to freeze well before the signal was
+  unusable: the start of each frame was no longer recognised in noise, although the picture itself was still
+  nearly clean. It now keeps coming, more and more speckled, until the signal is really gone, and parts that are
+  noise alone are left out so the last good picture stays in their place. On recordings of a VTX on a drone
+  indoors it showed between a tenth and three quarters of the frames before and nearly all of them now; with
+  noise added on the bench the picture now lasts about 8 dB further.
+
 - **Fewer stutters with HDZero on phones.** With the low-latency picture the stream from the adapter restarted
   20 to 40 times a minute on one phone, each a 0.2 s freeze. A block of samples that arrives late or with a
   part missing is now used as it is, the missing part blank, instead of starting the stream over.

@@ -11,7 +11,7 @@
 
 #include "hdz.h"
 
-static double first_frame_after(const char *rec, unsigned seed) {
+static double first_frame_after(const char *rec, unsigned seed, hdz::Status *end) {
   constexpr size_t B = 8192;
   constexpr double FROM = 2, TO = 4, END = 6;
   FILE *f = std::fopen(rec, "rb");
@@ -40,6 +40,7 @@ static double first_frame_after(const char *rec, unsigned seed) {
     if (keep) fe.push_resampled(y.data(), n, on);
   }
   std::fclose(f);
+  *end = fe.status();
   return first;
 }
 
@@ -47,9 +48,11 @@ int main(int argc, char **argv) {
   assert(argc == 2);
   bool ok = true;
   for (unsigned seed = 1; seed <= 6; seed++) {
-    const double s = first_frame_after(argv[1], seed);
-    std::printf("seed %u: first picture %.2f s after the drops end\n", seed, s);
-    ok &= s >= 0 && s < 1.0;
+    hdz::Status st;
+    const double s = first_frame_after(argv[1], seed, &st);
+    std::printf("seed %u: first picture %.2f s after the drops end, at the end evm %.1f dB frames %llu dropped %llu\n", seed, s, st.evm_db,
+                (unsigned long long)st.frames, (unsigned long long)st.dropped);
+    ok &= s >= 0 && s < 1.0 && st.evm_db < -15;
   }
   std::puts(ok ? "overload: ok" : "overload: FAIL");
   return ok ? 0 : 1;

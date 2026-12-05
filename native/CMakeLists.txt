@@ -136,11 +136,12 @@ if(NOT ANDROID)
       add_test(NAME hdz_${m} COMMAND ${PY} ${T}/check_frontend.py --${m} ${R})
     endforeach()
     add_test(NAME hdz_stress COMMAND ${PY} ${T}/check_stress.py ${R})
+    add_test(NAME hdz_weak COMMAND ${PY} ${T}/check_weak.py ${R})
     add_test(NAME hdz_datalink COMMAND ${PY} ${T}/check_datalink.py ${R})
     add_test(NAME hdz_overload COMMAND hdz_overload ${KEPYUR_HDZ_SPIKE}/out/stress/loop.cs16)
     add_test(NAME hdz_antennas COMMAND ${PY} ${T}/check_antennas.py ${R})
     set(HDZ_TESTS hdz_unit hdz_blocks_coef hdz_blocks_rgb hdz_frontend hdz_partial hdz_e2e hdz_chunks hdz_noise hdz_offset
-      hdz_timeline hdz_pipe hdz_stress hdz_datalink hdz_overload hdz_antennas)
+      hdz_timeline hdz_pipe hdz_stress hdz_weak hdz_datalink hdz_overload hdz_antennas)
   endif()
 
   if(KEPYUR_RADIO)

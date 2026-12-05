@@ -151,6 +151,8 @@ class FrontEnd {
   // the equalizer's side from here on (under push_sync, equalize's thread), with eq_ and pow_avg_ above
   // frames
   int special_run_ = 0;
+  static constexpr int INNER_WIN = 64;
+  float inner_[INNER_WIN] = {}, inner_mid_ = 0;  // the last symbols' share of inner points, and their median (equalize_symbol)
   struct Seen {
     const EqIn *in;  // null: none (since a lock, an unlock or a gap)
     uint64_t sym;
@@ -163,8 +165,12 @@ class FrontEnd {
   bool have_start_ = false;  // frame_start_ is of this lock
   unsigned cycle_ = 0x7f;    // the places in the cycle of 7 frames this frame can have, a bit each (equalize_symbol)
   int fly_ = 0;              // frames in a row started on schedule, their header not seen
+  bool have_odd_ = false;    // a header was seen off the frames' rhythm, and passed over ...
+  uint64_t odd_start_ = 0;   // ... where the frame would have started
   bool frame_sched_ = false;             // this frame was started on schedule
   int frame_syms_ = 0, frame_bad_ = 0;  // its picture symbols so far, and those that are noise
+  int frame_noise_ = 0;                  // ... those that are noise alone (INNER_NOISE), of the frame
+  int strip_syms_ = 0, strip_noise_ = 0;  // ... and of the rows not yet given out (set_strips)
   uint64_t last_start_ = 0;
   bool seen_start_ = false;
   struct Gain {  // one antenna's channel as channel_gain leaves it, kept between the symbols that share it

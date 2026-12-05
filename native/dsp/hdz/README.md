@@ -42,7 +42,7 @@ that are not built here.
 ## hdz_replay
 
 ```
-hdz_replay REC.cs16 [--b REC-b.cs16] [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--osd] [--frames | --bits OUT]
+hdz_replay REC.cs16 [--b REC-b.cs16] [--offset HZ] [--start S] [--seconds S] [--snr DB] [--avg N] [--chunk PAIRS] [--osd] [--frames | --bits OUT]
 hdz_replay --from-bits CELLS_FILE [--frame N]
 hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX
 ```
@@ -52,6 +52,7 @@ hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX
 | `--offset HZ` | where the carrier sits in the recording (default −1.98e6, R1 tuned 5660 MHz) |
 | `--b REC-b.cs16` | the second antenna's recording (the adapter's path B, as `wsdr_probe --dma 4 --path ab` writes it): both are decoded together, see "Two antennas" |
 | `--start S`, `--seconds S` | part of the recording to decode (also with `--bench`) |
+| `--snr DB` | white noise added to each antenna: the recording's power (antenna A's first chunk, DC out) that many dB over the noise inside the signal's 23 MHz. The recording's own noise is still in it |
 | `--avg N` | scattered-pilot cycles (4 symbols each) the channel estimate averages, centred (default 8) |
 | `--chunk PAIRS` | IQ pairs per `push` (default 65536) |
 | `--frames` | RGBX frames to stdout, the text to stderr; while no frame comes (lock lost, VTX off) the last good one is repeated every 1/60 s of input, so a clip keeps real time |
@@ -88,6 +89,7 @@ the script prints the recorder's last line; `stale` > 0 there means samples were
 | `offset` | `r1-g12` with `--offset 1.0e6` (3 MHz wrong) | no lock, no frame |
 | `timeline` | `cut30` from 7 s for 13 s (VTX off 8.25–17.65 s): `--frames` gives 60 frames a second through the outage | 779 of 780 |
 | `pipe` | `r1-g12` read from a pipe, as `live.sh` feeds it: the same frames as from the file | same |
+| `weak` | `r1-g12` with noise added (`--snr 12`, `--snr 8`): every frame of the clean run, none dropped, and the last tenth of each frame's cells no further from the clean frame's than the noise makes it (a frame a symbol out of place is 91 % wrong there) | 119 of 119 both; 27 % and 49 %; the fade `phone-124122` gives at least 175 frames (184 measured, 53 before) |
 | `stress` | made-up long recordings (`spike/make_stress.py` → `spike/out/stress/`): every frame equals one of the `r1-g12` run | see below |
 | `overload` | the front end falling behind (`hdz_overload`: `loop` resampled in banks, from 2 s to 4 s only random runs of them, as the radio's full queue passes on): a picture within 1 s of the drops ending, six seeds. Before the no-picture watchdog (locked 0.5 s without a picture → unlock) seed 4 stayed locked at evm −8 dB with no picture, as the phone did for 20 s | 0.03 s, every seed |
 | `radio_unit` | the radio's rules (`radio/rules.cpp`): scan list merge, what is watched after a scan (a scan that finds nothing keeps the channel being watched), stream restarts → `usb_unstable`, EVM → bars | pass |
@@ -791,6 +793,64 @@ a cheaper Combine. Power is also a poor judge there: in the frames only A decode
 47 of 67. Not done: a change the equalizer is told of (its window restarted at the change), which would let it
 switch freely without the damage. Known limit: an antenna that reads above 20 dB and still decodes badly is kept.
 
+## Weak signal (2026-12-04)
+
+Found with noise added to `r1-g12` (`--snr`): frames stopped at 14 dB while the picture at 16 dB was still nearly
+clean (a tenth of its cells wrong shows as a few specks: errors stay in their block) and the loops held their
+lock to 6 dB. Three things, all in `equalize_symbol`:
+
+- **Which symbols are picture symbols.** The header's symbols and the three markers inside every frame (159
+  symbols apart) are QPSK-like; they were told from picture symbols by fixed lines at a tenth (of the cells low in
+  amplitude, of the cells on the inner points). Noise carries both kinds over such a line: from 14 dB the header's
+  run of 13 never completed and no frame began, and from 10 dB a marker passed for a picture symbol, whose cells
+  then shift the rest of the frame by a symbol. Now one measure, the share of cells on the inner points, against a
+  line that follows the noise: halfway between where picture symbols are (the median of the last 64 symbols) and
+  where the others then are (they rise twice as fast: `INNER_CLEAN`).
+- **Headers off the frames' rhythm.** A fade's end or a stretch of zero samples can read as a header anywhere. One
+  that is not whole frames after the last start is passed over, unless the next one agrees with it (then the frames
+  have moved). The cycle of 7 is not exact (now and then the long frame is the 8th), so this goes by frame lengths,
+  not by `cycle_`.
+- **Noise alone.** Rows whose symbols are mostly noise (0.42 of their cells or more on the inner points; a picture
+  symbol at 5 dB has 0.37) are not given out, as a strip or as a frame: the picture before stays there.
+
+Frames delivered / dropped, before → now (`hdz_replay`, this PC):
+
+| recording | before | now |
+|---|---|---|
+| `r1-g12` + noise, 16 dB | 118 / 1 | 119 / 0 |
+| 14 dB | 24 / 51 | 119 / 0 |
+| 12 to 7 dB | 0 | 119 / 0 |
+| 6 dB, 5 dB | 0 | 117 / 1, 110 / 8 |
+| 4 dB | no lock | no lock |
+| `osd-kepyur` (VTX on a drone; gain 12), 2 s | 25 / 76 | 114 / 5 |
+| `osd-kepyur-g30`, `-g36`, 2 s | 13 / 2, 93 / 26 | 119 / 0, 119 / 0 |
+| `osd-kepyur-g33-4s`, 4 s | 147 / 57 | 235 / 4 |
+| `phone-124122` (evm −7 dB, stretches of nothing), 4 s | 53 / 62 | 184 / 43 |
+| `ab-r2-bench` both antennas (gain 12), 4 s | 24 / 28 | 238 / 0 |
+| `ab-r2-move-g30` both antennas, 5 s | 209 / 85 | 284 / 15 |
+| the same, antenna A alone | 123 / 156 | 283 / 14 |
+
+Unchanged: `r1-g12`, `colours`, `gratings-22`, `edges-05`, `levels-10`, `radio-r1`, `phone-r1`,
+`ab-r2-bench-g30`, `loop` (frames, dropped and evm as before); `cut30` 212 for 213. The equalizer's time is what it
+was (0.118 s for `r1-g12`'s 2 s on this PC: the median every 8 symbols for the count that went).
+
+Not done: a frame started on schedule is still dropped by its constellation error (`BAD_SYM`), which every symbol
+exceeds under 16 dB, so the flywheel does not carry a weak signal past a missed header. Not measured: a flight,
+the Quest, what the data link (OSD) gains.
+
+On the phone (vivo X200 Pro, T4U, R2, two antennas, 2026-12-04, half an hour): with the gain at its top (43–45 dB) and
+evm −8 to −11 dB the picture came at 44–56 fps; the equalizer's CPU as before (21–25 %).
+
+**Open.** Once in that half hour, for 27 s: locked, the level normal (100–224, gain 17–22 dB), evm steady at
+−10 dB, 9–45 fps with half the frames dropped, a picture of noise alone; then right again at the same gain and
+level. Real noise at that evm (8 dB) still gives a picture one can make out, so this was something else. Before
+this change the picture would have stood still there instead (no frame at that evm). Not found: whether it is a
+lock with the window off the symbols that the no-picture watchdog no longer ends (frames of noise count as
+frames), the stream's samples out of order for a while, or another transmitter. Not reproduced here, old code or
+new: a run of 3 to 20000 samples gone; `overload` with 24 seeds; what a late bank does (zeros, or the samples of
+two banks before, in place) 20 times a second. A recording taken while it lasts would tell: replayed from a fresh
+start it is clean (the decoder's state) or it is not (the samples).
+
 ## Late banks on a phone (2026-12-03)
 
 vivo X200 Pro, T4U, R2, two antennas, 40 MS/s. With the picture drawn by the GPU (the front buffer, or any GL
@@ -862,6 +922,7 @@ about 40 and make all of the above unnecessary for slowdowns of this size.
 - Equalize the symbol at the centre of the channel window (`--avg` cycles): channel per comb carrier from the
   scattered pilots squared, interpolated (worked out once per pilot cycle of 4 symbols); 180° from the continual
   pilots' signs per half; scale from a running mean of the data power; 16QAM decisions at ±0.67.
-- Frames: a run of 13 QPSK-like symbols starts a frame 3 symbols earlier; picture symbols (after the 17-symbol
+- Frames (what is QPSK-like, and what else starts or stops a frame: "Weak signal" above): a run of 13 QPSK-like
+  symbols starts a frame 3 symbols earlier; picture symbols (after the 17-symbol
   preamble, not QPSK-like) give their cells from the highest carrier down, XORed with the pattern; a frame is
   delivered at its 426th symbol, only if its preamble was seen while locked.
