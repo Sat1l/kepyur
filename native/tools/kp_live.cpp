@@ -38,11 +38,12 @@ int main(int argc, char **argv) {
   double mhz = 5769, secs = 60, rec_secs = 0, stop_after = -1, retune_s = -1, retune_mhz = 0, gain = Radio::kGainAuto;
   int systems = kBoth;
   Kind kind = Kind::Analog;
+  bool nano_540p90 = false;
   const auto is_hdz = [](const std::string &v) { return v == "hdz" || v == "hdzero"; };
   std::string rec_prefix;
   int rate = 1;
   Diversity diversity = Diversity::One;
-  bool frames = false, strips = false;
+  bool frames = false, strips = false, correct_dc_notch = false;
   int strip_rows = 0;
   for (int i = 1; i < argc; i++) {
     const std::string k = argv[i];
@@ -58,6 +59,8 @@ int main(int argc, char **argv) {
     else if (k == "--stop-after" && i + 1 < argc) stop_after = std::atof(argv[++i]);
     else if (k == "--retune" && i + 2 < argc) { retune_s = std::atof(argv[++i]); retune_mhz = std::atof(argv[++i]); }
     else if (k == "--frames") frames = true;
+    else if (k == "--540p90") nano_540p90 = true;
+    else if (k == "--correct-dc-notch") correct_dc_notch = true;
     else if (k == "--strips") {
       strips = true;
       if (i + 1 < argc && std::atoi(argv[i + 1]) > 0) strip_rows = std::atoi(argv[++i]);
@@ -70,7 +73,7 @@ int main(int argc, char **argv) {
     else if (k == "-v") set_log_debug(true);
     else {
       std::fprintf(stderr, "usage: kp_live [--scan [analog|hdz|both] [--stop-after SECONDS] | --watch MHZ [--kind analog|hdz] [--retune SECONDS MHZ] | --test RATE_SEL "
-                           "SECONDS] [--antennas 1|2|best] [--gain DB|auto] [--record SECONDS PREFIX] [--frames] [--strips [ROWS]] [-v]\n");
+                           "SECONDS] [--antennas 1|2|best] [--gain DB|auto] [--record SECONDS PREFIX] [--frames] [--correct-dc-notch] [--540p90] [--strips [ROWS]] [-v]\n");
       return 2;
     }
   }
@@ -86,7 +89,7 @@ int main(int argc, char **argv) {
     if (f.y1 < f.height) return;  // (a picture's last strip, or all of it)
     std::fwrite(pic.data(), 1, pic.size(), stdout);
     std::fflush(stdout);
-  });
+  }, correct_dc_notch);
   try {
     radio.open(-1);
   } catch (const std::exception &e) {
@@ -99,7 +102,7 @@ int main(int argc, char **argv) {
   if (strip_rows) radio.set_hdz_strip_rows(strip_rows);
   if (rec_secs > 0) radio.record(rec_secs, rec_prefix);
   if (mode == "scan") radio.scan(systems);
-  else if (mode == "watch") radio.watch(mhz * 1e6, kind);
+  else if (mode == "watch") radio.watch(mhz * 1e6, kind, nano_540p90);
   else radio.stream_test(rate, secs);
   const auto t0 = std::chrono::steady_clock::now();
   for (int tick = 1; !g_stop; tick++) {
@@ -109,7 +112,7 @@ int main(int argc, char **argv) {
       stop_after = -1;
     }
     if (retune_s >= 0 && std::chrono::steady_clock::now() - t0 > std::chrono::duration<double>(retune_s)) {
-      radio.watch(retune_mhz * 1e6, kind);
+      radio.watch(retune_mhz * 1e6, kind, nano_540p90);
       retune_s = -1;
     }
     if (tick % 10) continue;

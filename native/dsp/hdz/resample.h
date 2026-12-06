@@ -8,14 +8,15 @@
 namespace hdz {
 
 // cr[i] + i ci[i] = exp(i (a + b i)) for i < n (n >= 32): two sin / cos, the rest by multiplying, each value from
-// the one 32 before it (8 chains of 4 side by side: plain loops that vectorise). Re-seed within a few thousand
+// the one 32 before it (32 independent chains). Re-seed within a few thousand
 // values: float rounding grows by 6e-8 a step.
 void ramp(float *cr, float *ci, int n, double a, double b);
 
 class Resampler {
  public:
   // offset_hz: where the carrier sits in the input; the output has it at 0 Hz.
-  explicit Resampler(double offset_hz);
+  // correct_dc_notch compensates for the Archer T3U Plus's narrow dip around the receiver centre.
+  explicit Resampler(double offset_hz, bool correct_dc_notch = false);
   // Take the input's offset out before the mixer: the mean of each whole BLOCK of inputs, as a running mean of the
   // last 64, comes off the blocks after it. For two antennas (the 8812BU's path B has ~21 LSB, 12 dB over one
   // carrier: on a channel tuned without a shift it fills the signal's empty centre). Call before the first process.
@@ -27,14 +28,23 @@ class Resampler {
   static constexpr int UP = 27, DOWN = 40, TAPS = 24;  // taps per polyphase branch
 
  private:
-  static constexpr int BLOCK = 4096;         // inputs per oscillator table; it is rebuilt at multiples of it
+  void mix_corrected(const int16_t *iq, size_t at, int count);
+  static constexpr int BLOCK = 4096;         // inputs per mixer ramp
   std::vector<float> h_;                     // UP x TAPS, branch-major, oldest input first
   std::vector<float> re_, im_;               // mixed input: TAPS - 1 of history, then up to BLOCK new
   int fill_ = TAPS - 1;                      // valid samples in re_ / im_
   int64_t t_ = int64_t(UP) * (TAPS - 1);     // next output: UP x (index of its newest input) + its phase
   std::vector<float> osc_r_, osc_i_;         // mixer: exp(2 pi i cycles_per_sample n) for the inputs of this BLOCK
   double cycles_per_sample_;
+  static constexpr int MAX_PHASES = 8;
+  int phase_slots_ = 1;
+  double phase_keys_[MAX_PHASES];  // saved starting phase in turns, or 2 for an unused slot
+  size_t osc_slot_ = 0;           // offset of the current ramp within each oscillator table
   uint64_t n_ = 0;                           // input samples so far
+  const bool correct_dc_notch_;
+  std::complex<float> notch_dc_{}, notch_low_{};
+  int32_t notch_sum_i_ = 0, notch_sum_q_ = 0;
+  int notch_fill_ = 0;
   bool dc_ = false;
   int32_t sum_i_ = 0, sum_q_ = 0;            // remove_dc: this BLOCK's inputs so far (4096 x 32768 fits)
   double mean_i_ = 0, mean_q_ = 0;           // what comes off now

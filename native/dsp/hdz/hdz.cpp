@@ -5,10 +5,11 @@
 namespace hdz {
 
 Decoder::Decoder(Options o)
-    : fe_(o.offset_hz, o.avg_cycles, o.antennas),
-      rgbx_(size_t(W) * H * 4),
+    : fe_(o.offset_hz, o.avg_cycles, o.antennas, o.correct_dc_notch, o.nano_540p90),
+      rgbx_(o.nano_540p90 ? size_t(NANO_540P90.width) * NANO_540P90.height * 4 : size_t(W) * H * 4),
       on_cells_([this](const uint8_t *cells, size_t n, int, int) {
-        decode_frame(cells, n, rgbx_.data(), &prof_);
+        if (fe_.nano_540p90()) NANO_540P90.decode(cells, n, rgbx_.data(), &prof_);
+        else decode_frame(cells, n, rgbx_.data(), &prof_);
         (*on_frame_)(rgbx_.data());
       }) {}
 

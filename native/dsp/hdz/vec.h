@@ -15,4 +15,13 @@ inline f4 load4(const float *p) {
 inline float sum4(f4 v) { return (v[0] + v[1]) + (v[2] + v[3]); }
 inline void store4(float *p, f4 v) { __builtin_memcpy(p, &v, sizeof v); }
 
+// On ARM with Clang, keep the same rounding when a multiply and add are combined into a different loop.
+inline f4 mul_add4(f4 sum, f4 x, f4 y) {
+#if defined(__ARM_FEATURE_FMA) && __has_builtin(__builtin_elementwise_fma)
+  return __builtin_elementwise_fma(x, y, sum);
+#else
+  return sum + x * y;
+#endif
+}
+
 }  // namespace hdz

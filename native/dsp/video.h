@@ -39,6 +39,7 @@ struct Frame {
   const VideoStd *std;  // the analog standard (nullptr: an HDZero picture, 960 x 720)
   int y0 = 0, y1 = height;  // the lines that are new with this frame (unless said: all of them) ...
   LineTimes times{};    // ... and when they were taken
+  int fps = 0;          // nominal frame rate for digital video (analog uses std)
   bool finished() const { return y1 >= height; }
 };
 using FrameSink = std::function<void(const Frame &)>;

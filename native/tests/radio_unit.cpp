@@ -8,7 +8,9 @@
 #include "cores.h"
 #include "rules.h"
 
+#ifdef __linux__
 #include <sched.h>
+#endif
 
 using namespace kp;
 
@@ -168,6 +170,7 @@ static void test_raceband() {
 
 // Android resets a thread's affinity when it moves the app between cpusets: keep_on_core puts it back.
 static void test_keep_on_core() {
+#ifdef __linux__
   const int c = fastest_core();
   assert(c >= 0);
   assert(keep_on_core(c));    // was on all cores: pinned now
@@ -182,6 +185,12 @@ static void test_keep_on_core() {
   assert(sched_getaffinity(0, sizeof now, &now) == 0);
   assert(CPU_COUNT(&now) == 1 && CPU_ISSET(c, &now));
   assert(sched_setaffinity(0, sizeof all, &all) == 0);
+#else
+  bool alone = true;
+  assert(fastest_core(&alone) == -1 && !alone);
+  assert(!keep_on_core(0));
+  any_core();
+#endif
 }
 
 static void test_gain_control() {

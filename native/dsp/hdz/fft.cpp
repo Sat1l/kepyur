@@ -56,7 +56,9 @@ inline void pass(const float *__restrict xr, const float *__restrict xi, float *
 // The first pass (n = 1024, stride 1), four p at a time by hand: its four outputs per p interleave (y[4 p .. 4 p + 3]),
 // which no compiler vectorises reliably.
 // Four vectors of outputs, element j of each for p + j, transposed into four straight stores.
-inline void pass_first(const float *__restrict xr, const float *__restrict xi, float *__restrict yr, float *__restrict yi) {
+template <bool rotate>
+inline void pass_first(const float *__restrict xr, const float *__restrict xi, float *__restrict yr, float *__restrict yi,
+                       const float *__restrict wr = nullptr, const float *__restrict wi = nullptr) {
   constexpr int m = N / 4;
   const auto put = [](float *y, f4 o0, f4 o1, f4 o2, f4 o3) {
     const f4 t0 = __builtin_shufflevector(o0, o1, 0, 4, 1, 5), t1 = __builtin_shufflevector(o2, o3, 0, 4, 1, 5);
@@ -64,9 +66,26 @@ inline void pass_first(const float *__restrict xr, const float *__restrict xi, f
     store4(y, __builtin_shufflevector(t0, t1, 0, 1, 4, 5)), store4(y + 4, __builtin_shufflevector(t0, t1, 2, 3, 6, 7));
     store4(y + 8, __builtin_shufflevector(t2, t3, 0, 1, 4, 5)), store4(y + 12, __builtin_shufflevector(t2, t3, 2, 3, 6, 7));
   };
+  const auto load = [&](int p, f4 &re, f4 &im) {
+    if constexpr (rotate) {
+      const f4 a = load4(xr + 2 * p), b = load4(xr + 2 * p + 4);
+      const f4 r = __builtin_shufflevector(a, b, 0, 2, 4, 6);
+      const f4 i = __builtin_shufflevector(a, b, 1, 3, 5, 7);
+      const f4 c = load4(wr + p), s = load4(wi + p);
+      // Use the rounding order of the separate vectorized carrier mixer.
+      re = mul_add4(r * c, i, -s);
+      im = mul_add4(r * s, i, c);
+    } else {
+      re = load4(xr + p);
+      im = load4(xi + p);
+    }
+  };
   for (int p = 0; p < m; p += 4) {
-    const f4 ar = load4(xr + p), ai = load4(xi + p), br = load4(xr + p + m), bi = load4(xi + p + m);
-    const f4 cr = load4(xr + p + 2 * m), ci = load4(xi + p + 2 * m), dr = load4(xr + p + 3 * m), di = load4(xi + p + 3 * m);
+    f4 ar, ai, br, bi, cr, ci, dr, di;
+    load(p, ar, ai);
+    load(p + m, br, bi);
+    load(p + 2 * m, cr, ci);
+    load(p + 3 * m, dr, di);
     const f4 w1r = load4(&TW.r[0][p]), w1i = load4(&TW.i[0][p]), w2r = load4(&TW.r[1][p]), w2i = load4(&TW.i[1][p]);
     const f4 w3r = load4(&TW.r[2][p]), w3i = load4(&TW.i[2][p]);
     const f4 apcr = ar + cr, apci = ai + ci, amcr = ar - cr, amci = ai - ci;
@@ -77,15 +96,25 @@ inline void pass_first(const float *__restrict xr, const float *__restrict xi, f
   }
 }
 
-}  // namespace
-
-// 1024 = 4^5: five radix-4 passes, alternating between the two pairs of arrays; the fifth lands in (tr, ti).
-void fft1024(float *re, float *im, float *tr, float *ti) {
-  pass_first(re, im, tr, ti);
+inline void pass_rest(float *re, float *im, float *tr, float *ti) {
   pass<256, 4>(tr, ti, re, im, 256);
   pass<64, 16>(re, im, tr, ti, 256 + 64);
   pass<16, 64>(tr, ti, re, im, 256 + 64 + 16);
   pass<4, 256>(re, im, tr, ti, 0);
+}
+
+}  // namespace
+
+// 1024 = 4^5: five radix-4 passes, alternating between the two pairs of arrays; the fifth lands in (tr, ti).
+void fft1024(float *re, float *im, float *tr, float *ti) {
+  pass_first<false>(re, im, tr, ti);
+  pass_rest(re, im, tr, ti);
+}
+
+void fft1024_rotated(const std::complex<float> *x, const float *wr, const float *wi,
+                     float *re, float *im, float *tr, float *ti) {
+  pass_first<true>(reinterpret_cast<const float *>(x), nullptr, tr, ti, wr, wi);
+  pass_rest(re, im, tr, ti);
 }
 
 void fft1024(std::complex<float> *x) {

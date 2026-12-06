@@ -4,6 +4,9 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "hdz.h"
 #include "frontend.h"
@@ -14,14 +17,24 @@ namespace hdz {
 
 namespace {
 
+// A group read as one 64-bit window, with the first bit at the top.
+struct BitWindow {
+  uint64_t bits;
+  int number(int offset, int width) const {
+    return int((bits << offset) >> 1 >> (63 - width));
+  }
+  int signed_value(int offset, int value) const {
+    return (bits >> (63 - offset) & 1) ? -value : value;
+  }
+};
+
 // A block's stream bits packed into one word, the first bit at the top; reads past the end are 0 (thumb pads with
-// zeros where it indexes past the end). Positions stay under 128.
+// zeros where it indexes past the end).
 struct Bits {
   unsigned __int128 x;
   int n;
-  uint64_t from(int p) const { return uint64_t((x << (p & 127)) >> 64); }  // the 64 bits from p, the first at the top
-  int at(int i) const { return int(x >> (127 - i)) & 1; }
-  int num(int a, int w) const { return int(from(a) >> 1 >> (63 - w)); }  // w bits from a, first bit most significant
+  BitWindow from(int p) const { return {uint64_t((x << (p & 127)) >> 64)}; }
+  int num(int a, int w) const { return from(a).number(0, w); }
 };
 
 // Stream bits given one per byte (the tests' and the tool's entry points).
@@ -46,17 +59,28 @@ inline uint64_t gather8(const uint8_t *cells) {
   return halve(w & 0x0303030303030303u) | halve(w >> 2 & 0x0303030303030303u) << 16;
 }
 
-// The stream bits of a luma block's 22 cells and of a chroma block's 9, as unit_bits orders them: the sign bits
-// cell by cell, then the inner/outer bits the same way. (The last eight cells overlap the ones before.)
-inline Bits luma_bits(const uint8_t *cells) {
-  const uint64_t a = gather8(cells), b = gather8(cells + 8), c = gather8(cells + 14);
-  const uint64_t s = (a & 0xffff) << 28 | (b & 0xffff) << 12 | (c & 0xfff), m = (a >> 16) << 28 | (b >> 16) << 12 | (c >> 16 & 0xfff);
-  return {(static_cast<unsigned __int128>(s) << 44 | m) << 40, 88};
-}
-inline Bits chroma_bits(const uint8_t *cells) {
-  const uint64_t a = gather8(cells), b = gather8(cells + 1);
-  const uint64_t s = (a & 0xffff) << 2 | (b & 3), m = (a >> 16) << 2 | (b >> 16 & 3);
-  return {static_cast<unsigned __int128>(s << 18 | m) << 92, 36};
+// Concatenate all sign pairs, then all magnitude pairs. The last gather may overlap the
+// previous one. Keep only its trailing pairs so it never reads beyond the block.
+template <int N>
+inline Bits block_bits(const uint8_t *cells) {
+  static_assert(N >= 8 && N <= 23);
+  uint64_t signs = 0, magnitudes = 0;
+  for (int i = 0; i < N / 8; ++i) {
+    const uint64_t a = gather8(cells + i * 8);
+    signs = (signs << 16) | (a & 0xffff);
+    magnitudes = (magnitudes << 16) | (a >> 16);
+  }
+  if constexpr (N % 8) {
+    constexpr int tail = 2 * (N % 8);
+    constexpr uint64_t mask = (1u << tail) - 1;
+    const uint64_t a = gather8(cells + N - 8);
+    signs = (signs << tail) | (a & mask);
+    magnitudes = (magnitudes << tail) | ((a >> 16) & mask);
+  }
+  const auto bits = (static_cast<unsigned __int128>(signs) << (2 * N)) | magnitudes;
+  // For the 56-cell layout, zero-extend the assembled streams to 88 / 36 bits.
+  // The 66-cell layout uses all 92 / 40 bits, including the last coefficient group.
+  return {bits << (128 - 4 * N), N == 20 ? 88 : N == 8 ? 36 : 4 * N};
 }
 
 // thumb._groups for one block: cnt sign bits then cnt magnitudes of width v, value sign * magnitude * step, a
@@ -65,30 +89,31 @@ inline Bits chroma_bits(const uint8_t *cells) {
 // branches, because which groups a block has and how wide is as good as random (mispredicted branches were a
 // quarter of the block decoder's time).
 inline int group(const Bits &x, int p, int32_t *out, int first, int cnt, int v, int32_t step) {
-  const uint64_t g = x.from(p);
-  const bool fits = p + cnt <= x.n;
+  const BitWindow g = x.from(p);
   for (int k = 0; k < cnt; k++) {
     const int a = cnt + k * v;  // of this magnitude, within the group
-    const int32_t mag = int32_t((g << a) >> 1 >> (63 - v));
-    out[first + k] = fits && p + a + v <= x.n ? ((g >> (63 - k) & 1) ? -mag : mag) * step : 0;
+    out[first + k] = p + a + v <= x.n ? g.signed_value(k, g.number(a, v)) * step : 0;
   }
   return v ? p + cnt + cnt * v : p;
 }
 
-// thumb's orthonormal 8-point DCT basis: d[k][n], and d2 with every value twice (the colour, at the luma's width);
-// at[v][u]: the zigzag place of vertical frequency v, horizontal u.
+// thumb's orthonormal 8-point DCT basis: d[k][n], and d2 with every value twice for full-width chroma.
 struct Dct {
   float d[8][8], d2[8][16];
-  uint8_t at[8][8];
   Dct() {
     for (int k = 0; k < 8; k++)
       for (int n = 0; n < 8; n++)
         d[k][n] = d2[k][2 * n] = d2[k][2 * n + 1] = float(std::sqrt(2.0 / 8) * std::cos(M_PI * (n + 0.5) * k / 8) / (k ? 1 : std::sqrt(2.0)));
-    for (int k = 0; k < 64; k++) at[ZIGZAG[k].v][ZIGZAG[k].u] = uint8_t(k);
   }
 };
 
 const Dct DCT;
+
+constexpr int zigzag_index(int v, int u) {
+  // The IDCT only uses the first eight diagonals of ZIGZAG.
+  const int diagonal = v + u;
+  return diagonal * (diagonal + 1) / 2 + (diagonal % 2 ? v : u);
+}
 
 // thumb._idct of a block's first SENT zigzag coefficients (all it can carry) x scale, to 8 lines of WD values,
 // `stride` apart: WD = 8, or 16 with every value twice. The coefficients sit in a corner of the block: horizontal +
@@ -106,8 +131,8 @@ inline void idct(const int32_t *coef, float scale, float *o, ptrdiff_t stride) {
   f4 sum[VMAX + 1][NV];
   for (int v = 0; v <= VMAX; v++)
     for (int n = 0; n < NV; n++) {
-      f4 acc = load4(h + 4 * n) * c[DCT.at[v][0]];
-      for (int u = 1; u + v <= DIAG; u++) acc += load4(h + u * WD + 4 * n) * c[DCT.at[v][u]];
+      f4 acc = load4(h + 4 * n) * c[zigzag_index(v, 0)];
+      for (int u = 1; u + v <= DIAG; u++) acc += load4(h + u * WD + 4 * n) * c[zigzag_index(v, u)];
       sum[v][n] = acc;
     }
   for (int i = 0; i < 4; i++)
@@ -116,12 +141,12 @@ inline void idct(const int32_t *coef, float scale, float *o, ptrdiff_t stride) {
       for (int v = 2; v <= VMAX; v += 2) even += sum[v][n] * DCT.d[v][i];
       for (int v = 3; v <= VMAX; v += 2) odd += sum[v][n] * DCT.d[v][i];
       const f4 top = even + odd, bottom = even - odd;  // d[v][7 - i] = d[v][i], negated for odd v
-      __builtin_memcpy(o + i * stride + 4 * n, &top, sizeof top);
-      __builtin_memcpy(o + (7 - i) * stride + 4 * n, &bottom, sizeof bottom);
+      store4(o + i * stride + 4 * n, top);
+      store4(o + (7 - i) * stride + 4 * n, bottom);
     }
 }
 
-uint8_t clip(float v) { return uint8_t(std::clamp(v, 0.0f, 255.0f)); }  // then truncated, like astype(uint8)
+[[maybe_unused]] uint8_t clip(float v) { return uint8_t(std::clamp(v, 0.0f, 255.0f)); }  // then truncated, like astype(uint8)
 
 }  // namespace
 
@@ -148,20 +173,25 @@ void luma(const Bits &x, int32_t out[32]) {
   const Lw lw = LUMA_TAB[x.num(0, 6)];
   int p = 99;  // thumb: a code not in the table reads nothing
   if (lw.L >= 0) {
-    out[0] = (x.at(21) ? -1 : 1) * x.num(25, lw.L) * DC_STEP * 8;
-    for (int k = 0; k < 3; k++) out[1 + k] = (x.at(22 + k) ? -1 : 1) * (2 * x.num(25 + lw.L + k * lw.w, lw.w) + 1) * (STEP1 / 2);
+    const BitWindow g = x.from(21);
+    out[0] = g.signed_value(0, g.number(4, lw.L)) * DC_STEP * 8;
+    for (int k = 0; k < 3; k++) {
+      const int magnitude = 2 * g.number(4 + lw.L + k * lw.w, lw.w) + 1;
+      out[1 + k] = g.signed_value(1 + k, magnitude) * (STEP1 / 2);
+    }
     p = 25 + lw.L + 3 * lw.w;
   }
   p = group(x, p, out, 4, 4, x.num(6, 3), STEPS[4]);
   int nxt = 99;
   const Ab ab = CFIELD[x.num(9, 4)];
-  if (ab.a >= 0 && p < 88) {
+  if (ab.a >= 0 && p < x.n) {
     const int a = ab.a, b = ab.b;
     nxt = p + (a + b ? 4 + 2 * a + 2 * b : 0);
     const int off[4] = {0, a, 2 * a, 2 * a + b}, wd[4] = {a, a, b, b};
-    for (int k = 0; a + b && k < 4; k++) {
-      int s = p + 4 + off[k];
-      out[8 + k] = s + wd[k] <= 88 ? (x.at(p + k) ? -1 : 1) * x.num(s, wd[k]) * STEPS[8] : 0;
+    const BitWindow g = x.from(p);
+    for (int k = 0; k < 4; k++) {
+      const int s = 4 + off[k];
+      out[8 + k] = p + s + wd[k] <= x.n ? g.signed_value(k, g.number(s, wd[k])) * STEPS[8] : 0;
     }
   }
   nxt = group(x, nxt, out, 12, 4, x.num(13, 3), STEPS[12]);
@@ -175,10 +205,13 @@ void chroma(const Bits &x, int32_t out[16]) {
   const Lw lw = LUMA_TAB[code];  // codes 0..31 are all in the table
   int p = 10;                    // code 0 (no colour) has no sign bits
   if (code != 0) {
-    out[0] = (x.at(10) ? -1 : 1) * x.num(14, lw.L) * CDC_STEP * 8;
+    const BitWindow g = x.from(10);
+    out[0] = g.signed_value(0, g.number(4, lw.L)) * CDC_STEP * 8;
     for (int k = 0; k < 3; k++)
-      if (14 + lw.L + (k + 1) * lw.w <= 36)
-        out[1 + k] = (x.at(11 + k) ? -1 : 1) * (2 * x.num(14 + lw.L + k * lw.w, lw.w) + 1) * (CSTEP1 / 2);
+      if (14 + lw.L + (k + 1) * lw.w <= x.n) {
+        const int magnitude = 2 * g.number(4 + lw.L + k * lw.w, lw.w) + 1;
+        out[1 + k] = g.signed_value(1 + k, magnitude) * (CSTEP1 / 2);
+      }
     p = 14 + lw.L + 3 * lw.w;
   }
   p = group(x, p, out, 4, 4, x.num(5, 3), CSTEP2);
@@ -199,33 +232,67 @@ void chroma_coefficients(const uint8_t bits[36], int32_t out[64]) {
 
 void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, Profile *prof) { decode_rows(cells, n_cells, rgbx, 0, ROWS, prof); }
 
-void decode_rows(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, int row1, Profile *prof) {
-  n_cells = std::min(n_cells, STREAM);
+namespace {
+
+template <int W, int H, int Y_CELLS, int C_CELLS>
+void decode_grid(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, int row1, Profile *prof) {
+  constexpr int UNITS = W / 16, UNIT = 2 * (Y_CELLS + C_CELLS);
+#if defined(__aarch64__)
+  constexpr int CHROMA_W = 8;   // Duplicate chroma as it enters the colour conversion.
+#else
+  constexpr int CHROMA_W = 16;  // Full-width arrays keep the portable conversion vectorizable.
+#endif
+  constexpr int CHROMA_STRIDE = CHROMA_W * UNITS;
   uint8_t pad[UNIT];
   int32_t coef[32];
-  float Y[8][W], Cb[8][W], Cr[8][W];  // one picture row of 8 lines; the colour at the luma's width (each value twice)
+  float Y[8][W], Cb[8][CHROMA_STRIDE], Cr[8][CHROMA_STRIDE];  // one picture row of 8 lines
   const auto now = [] { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
   for (int r = row0; r < row1; r++) {
     const double t0 = prof ? now() : 0;
     for (int u = 0; u < UNITS; u++) {
       const size_t at = (size_t(r) * UNITS + u) * UNIT;
-      const uint8_t *unit = cells + at;
+      const uint8_t *unit = pad;
       if (at + UNIT > n_cells) {  // the stream ends inside or before this unit
         std::memset(pad, 0, UNIT);
         if (at < n_cells) std::memcpy(pad, cells + at, n_cells - at);
-        unit = pad;
+      } else {
+        unit = cells + at;
       }
-      // a unit of 62 cells: two luma blocks (22 cells each), then its chroma halves (Cb = cells 44-52, Cr = 53-61)
+      // Two luma blocks followed by Cb and Cr.
       for (int j = 0; j < 2; j++) {
-        luma(luma_bits(unit + 22 * j), coef);
+        luma(block_bits<Y_CELLS>(unit + Y_CELLS * j), coef);
         idct<8, 32, 7, 6>(coef, 128.0f / 24576, &Y[0][u * 16 + 8 * j], W);
-        chroma(chroma_bits(unit + 44 + 9 * j), coef);
-        idct<16, 16, 5, 4>(coef, 127.0f / 1920, j ? &Cr[0][u * 16] : &Cb[0][u * 16], W);
+        chroma(block_bits<C_CELLS>(unit + 2 * Y_CELLS + C_CELLS * j), coef);
+        idct<CHROMA_W, 16, 5, 4>(coef, 127.0f / 1920,
+                                j ? &Cr[0][u * CHROMA_W] : &Cb[0][u * CHROMA_W], CHROMA_STRIDE);
       }
     }
     const double t1 = prof ? now() : 0;
-    for (int i = 0; i < 8; i++) {
+    const int lines = H % 8 ? std::min(8, H - 8 * r) : 8;
+    for (int i = 0; i < lines; i++) {
       uint8_t *p = rgbx + (size_t(r) * 8 + i) * W * 4;
+#if defined(__aarch64__)
+      // Truncate to unsigned integers, then saturate to a byte.
+      const auto quantize = [](float32x4_t lo, float32x4_t hi) {
+        const auto pixels = vqmovn_high_u32(vqmovn_u32(vcvtq_u32_f32(lo)), vcvtq_u32_f32(hi));
+        return vqmovn_u16(pixels);
+      };
+      for (int x = 0; x < W; x += 8) {
+        const auto l0 = vaddq_f32(vld1q_f32(Y[i] + x), vdupq_n_f32(128.0f));
+        const auto l1 = vaddq_f32(vld1q_f32(Y[i] + x + 4), vdupq_n_f32(128.0f));
+        const auto cb = vld1q_f32(Cb[i] + x / 2);
+        const auto cb0 = vzip1q_f32(cb, cb), cb1 = vzip2q_f32(cb, cb);
+        const auto cr = vld1q_f32(Cr[i] + x / 2);
+        const auto cr0 = vzip1q_f32(cr, cr), cr1 = vzip2q_f32(cr, cr);
+        // Match the multiply-add order of the vectorized portable conversion.
+        const auto red = quantize(vfmaq_n_f32(l0, cr0, 1.402f), vfmaq_n_f32(l1, cr1, 1.402f));
+        const auto green = quantize(vfmaq_n_f32(vfmaq_n_f32(l0, cb0, -0.344f), cr0, -0.714f),
+                                    vfmaq_n_f32(vfmaq_n_f32(l1, cb1, -0.344f), cr1, -0.714f));
+        const auto blue = quantize(vfmaq_n_f32(l0, cb0, 1.772f), vfmaq_n_f32(l1, cb1, 1.772f));
+        const uint8x8x4_t rgba = {{red, green, blue, vdup_n_u8(255)}};
+        vst4_u8(p + 4 * x, rgba);
+      }
+#else
       for (int x = 0; x < W; x++) {
         const float L = 128 + Y[i][x], cb = Cb[i][x], cr = Cr[i][x];  // three straight arrays: the loop vectorises
         const uint32_t px = uint32_t(clip(L + 1.402f * cr)) | uint32_t(clip(L - 0.344f * cb - 0.714f * cr)) << 8 |
@@ -234,9 +301,27 @@ void decode_rows(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, 
         // _FORTIFY_SOURCE, whose checked memcpy keeps this loop scalar (3 x slower)
         __builtin_memcpy(p + 4 * x, &px, 4);
       }
+#endif
     }
     if (prof) prof->blocks += t1 - t0, prof->colour += now() - t1;
   }
+}
+
+template <int W, int H, int Y_CELLS, int C_CELLS>
+constexpr PictureLayout picture_layout() {
+  constexpr int rows = (H + 7) / 8;
+  return {W, H, size_t(rows) * (W / 16) * 2 * (Y_CELLS + C_CELLS),
+          decode_grid<W, H, Y_CELLS, C_CELLS>};
+}
+
+}  // namespace
+
+const PictureLayout NANO_720P60 = picture_layout<960, 720, 20, 8>();
+const PictureLayout NANO_540P90 = picture_layout<720, 540, 23, 10>();
+const PictureLayout NANO_540P60 = picture_layout<720, 540, 22, 9>();
+
+void decode_rows(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, int row1, Profile *prof) {
+  decode_grid<W, H, 22, 9>(cells, std::min(n_cells, STREAM), rgbx, row0, row1, prof);
 }
 
 }  // namespace hdz

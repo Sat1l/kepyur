@@ -103,15 +103,19 @@ if(NOT ANDROID)
   add_executable(kp_pending_picture_test tests/pending_picture_test.cpp)
   target_include_directories(kp_pending_picture_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(kp_pending_picture_test PRIVATE kepyur_dsp)
-  target_compile_options(kp_pending_picture_test PRIVATE -O1 -g -Wall -Wextra -UNDEBUG -fsanitize=address,undefined -fno-sanitize-recover=all)
-  target_link_options(kp_pending_picture_test PRIVATE -fsanitize=address,undefined)
+  set(KEPYUR_PICTURE_TEST_SANITIZERS "address,undefined" CACHE STRING "Sanitizers for the pending-picture test")
+  target_compile_options(kp_pending_picture_test PRIVATE -O1 -g -Wall -Wextra -UNDEBUG -fsanitize=${KEPYUR_PICTURE_TEST_SANITIZERS} -fno-sanitize-recover=all)
+  target_link_options(kp_pending_picture_test PRIVATE -fsanitize=${KEPYUR_PICTURE_TEST_SANITIZERS})
   add_test(NAME pending_picture COMMAND kp_pending_picture_test)
   set_tests_properties(pending_picture PROPERTIES LABELS kp)
   add_executable(hdz_queue tools/hdz_queue.cpp)  # the radio's front-end queue replayed on a recording (dsp/hdz/README.md)
   target_link_libraries(hdz_queue PRIVATE hdz_dsp)
   target_compile_options(hdz_queue PRIVATE -O2 -Wall -Wextra)
 
-  # HDZero's checks read kepyur-hd's recordings and Python reference (89 GB, not in any repository): they are
+  add_test(NAME hdz_picture COMMAND ${PY} ${T}/check_picture.py $<TARGET_FILE:hdz_replay>)
+  set_tests_properties(hdz_picture PROPERTIES LABELS kp)
+
+  # The other HDZero checks read kepyur-hd's recordings and Python reference (89 GB, not in any repository): they are
   # only there where that directory is
   set(KEPYUR_HDZ_SPIKE "${KEPYUR_ROOT}/../kepyur-hd/spike" CACHE PATH "kepyur-hd's spike directory (recordings, reference)")
   set(HDZ_TESTS "")
@@ -152,6 +156,27 @@ if(NOT ANDROID)
     add_executable(kp_live tools/kp_live.cpp)
     target_link_libraries(kp_live PRIVATE kepyur_radio Threads::Threads)
     target_compile_options(kp_live PRIVATE -O2 -Wall)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+      enable_language(OBJCXX)
+      set(icon "${CMAKE_CURRENT_BINARY_DIR}/Kepyur.icns")
+      set(icon_png "${KEPYUR_ROOT}/web/app/public/icon-512.png")
+      add_custom_command(OUTPUT "${icon}" COMMAND sips -s format icns "${icon_png}" --out "${icon}" DEPENDS "${icon_png}")
+      set(resources "${icon}" "${KEPYUR_ROOT}/web/app/src/osd/BTFL_000.bmp"
+                    "${KEPYUR_ROOT}/LICENSE" "${KEPYUR_ROOT}/THIRD_PARTY_NOTICES.md")
+      set_source_files_properties(${resources} PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+      add_executable(Kepyur MACOSX_BUNDLE macos/Main.mm macos/VideoView.mm macos/OBSOutput.mm macos/Adapter.mm macos/Preview.cpp ${resources})
+      set_target_properties(Kepyur PROPERTIES OBJCXX_STANDARD 20 OBJCXX_STANDARD_REQUIRED YES
+        MACOSX_BUNDLE_GUI_IDENTIFIER "com.kepyur.receiver.macos" MACOSX_BUNDLE_ICON_FILE "Kepyur.icns"
+        MACOSX_BUNDLE_BUNDLE_NAME "Kepyur" MACOSX_BUNDLE_SHORT_VERSION_STRING "0.0.2" MACOSX_BUNDLE_BUNDLE_VERSION "1")
+      target_compile_options(Kepyur PRIVATE -Wall -Wextra "$<$<COMPILE_LANGUAGE:OBJCXX>:-fobjc-arc>")
+      target_link_libraries(Kepyur PRIVATE kepyur_radio "-framework AppKit" "-framework QuartzCore"
+        "-framework AVFoundation" "-framework CoreMedia" "-framework CoreVideo" "-framework Accelerate" "-framework IOKit" "-framework Metal")
+      target_link_options(Kepyur PRIVATE -Wl,-headerpad_max_install_names -Wl,-dead_strip)
+      add_executable(kp_macos_preview_test tests/macos_preview.cpp macos/Preview.cpp)
+      target_link_libraries(kp_macos_preview_test PRIVATE kepyur_dsp)
+      add_test(NAME macos_preview COMMAND kp_macos_preview_test)
+      set_tests_properties(macos_preview PROPERTIES LABELS kp TIMEOUT 20)
+    endif()
     # kp_live with a simulated receiver that plays a recording back as a tunable adapter (KP_SIM_FILE):
     # the scan -> pick -> watch flow end to end without hardware. sim_receiver.o supplies every
     # wsdr::Receiver symbol, so the archive's receiver.o is never pulled in.

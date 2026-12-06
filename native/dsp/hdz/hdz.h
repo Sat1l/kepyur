@@ -9,6 +9,8 @@ namespace hdz {
 
 constexpr int W = 960, H = 720;
 constexpr int ROWS = 90, UNITS = 60, UNIT = 62;              // picture rows of 8 lines, units per row, cells per unit
+constexpr int NANO90_ROWS = 68;
+constexpr size_t NANO90_CELLS = 198990;  // 67 complete rows of 45 units with 66 cells each
 constexpr size_t STREAM = size_t(89 * UNITS + 50) * UNIT;    // cells of picture in a 426-symbol frame
 
 }  // namespace hdz
@@ -23,6 +25,8 @@ struct DecoderOptions {  // outside Decoder: GCC rejects `= {}` of a nested stru
   double offset_hz = -1.98e6;  // where the carrier sits in the input
   int avg_cycles = 8;          // scattered-pilot cycles the channel estimate averages
   int antennas = 1;            // 2: push takes the second antenna's samples too (FrontEnd)
+  bool correct_dc_notch = false;
+  bool nano_540p90 = false;
 };
 
 class Decoder {

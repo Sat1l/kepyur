@@ -22,6 +22,7 @@ struct Status {
   uint64_t frames, dropped;
   float ant_snr_db[2];  // per antenna: channel power over the noise on the empty carriers (0: none yet, or unlocked)
   int ants;             // 1 or 2: how many of ant_snr_db are set
+  uint64_t timing_unlocks = 0, missed_headers_90 = 0;
 };
 
 // Seconds spent per stage (hdz_replay --bench).
@@ -58,7 +59,7 @@ class FrontEnd {
   // channel estimate averages, centred on the symbol it equalizes. antennas: 1, or 2 for the adapter's two paths
   // combined carrier by carrier (every push then takes the second antenna's samples too, as AntennaPrep leaves
   // them: same count, lined up with the first's).
-  explicit FrontEnd(double offset_hz = -1.98e6, int avg_cycles = 8, int antennas = 1);
+  explicit FrontEnd(double offset_hz = -1.98e6, int avg_cycles = 8, int antennas = 1, bool correct_dc_notch = false, bool nano_540p90 = false);
   // on_frame gets one byte per cell (thumb.stream_bits, XOR pattern applied), only for frames whose preamble and
   // whole picture were received while locked.
   void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame, const int16_t *iq_b = nullptr);
@@ -72,6 +73,7 @@ class FrontEnd {
   // A front end fed by push_sync is only ever fed that way; status() belongs to push_sync's thread.
   void push_sync(const std::complex<float> *y, size_t n, std::vector<EqIn> &out, const std::complex<float> *y_b = nullptr);
   int antennas() const { return ants_; }
+  bool nano_540p90() const { return nano_540p90_; }
   // Low latency: a frame's rows go to on_frame every `rows` of them (8 lines each), with the symbol that completes
   // them, and what is left with its last; 0 (the default): the whole frame then. The equalizer's side.
   void set_strips(int rows) { strip_rows_ = rows; }
@@ -97,6 +99,8 @@ class FrontEnd {
     const float *h2r, *h2i, *noise;
   };
   int equalize_symbol(uint64_t s, const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt, const SecondIn *sec);
+  void append_picture_cells(int ph, const float scale[2], size_t limit);
+  int frame_nano90(uint64_t sym, bool picture, int ph, const float scale[2]);
   void eq_event(EqIn::Kind k);  // sync side: a lock or an unlock, to the equalizer in order with the symbols
   void eq_apply(EqIn::Kind k);
   void unlock();
@@ -108,6 +112,7 @@ class FrontEnd {
   const double offset_hz_;
   const int avg_;                // symbols in the channel window (4 x avg_cycles)
   const int ants_;               // antennas: per-antenna state below is [antenna]
+  const bool nano_540p90_;
   const int look_;               // symbols between one's band and its equalizing: those after it in the window
   Resampler rs_, rs_b_;
   std::vector<cf> rs_out_, rs_out_b_, ring_[2];
@@ -185,6 +190,8 @@ class FrontEnd {
   // status
   Profile prof_;
   std::atomic<uint64_t> frames_{0}, dropped_{0};  // atomic: the equalizer writes, the sync side reads
+  uint64_t last_header_90_ = 0;
+  std::atomic<uint64_t> missed_headers_90_{0}, timing_unlocks_{0};
   std::atomic<double> evm_acc_{-1};               // < 0: none yet
   std::atomic<float> signal_[2] = {};             // per antenna: the channel's mean power, running (<= 0: none yet)
 };

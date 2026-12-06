@@ -6,6 +6,10 @@
 #include <cmath>
 #include <cstring>
 
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
+
 #include "fft.h"
 #include "hdz.h"
 #include "tables.h"
@@ -58,6 +62,10 @@ struct Layout {
   uint8_t gx[4][N];    // per pilot phase: the XOR pattern as stream bits (thumb.stream_bits)
   uint16_t cell[4][N]; // per pilot phase: the carriers with a data cell, from the highest down
   int n_cell[4] = {};
+#if defined(__aarch64__)
+  struct CellGroup { uint8_t index[16] = {}, count = 0; };
+  CellGroup groups[4][EqIn::NB / 16];  // complete blocks of 16 carriers, starting at the highest
+#endif
   Layout() {
     for (int i = 0; i < 24; i++) pil[i] = bin(PILOTS[i]);
     int n = 0;
@@ -78,7 +86,15 @@ struct Layout {
       for (int j = N - 1; j >= 0; j--) {
         const int fi = XOR_PATTERN[ph][j] >> 2, fq = XOR_PATTERN[ph][j] & 3;  // 16QAM point: level index of I and of Q
         gx[ph][j] = uint8_t((fi >= 2) | (fq >= 2) << 1 | (fi == 0 || fi == 3) << 2 | (fq == 0 || fq == 3) << 3);
-        if (DATA_CELL[ph][j] && band[j]) cell[ph][n_cell[ph]++] = uint16_t(j);
+        if (!DATA_CELL[ph][j] || !band[j]) continue;
+        cell[ph][n_cell[ph]++] = uint16_t(j);
+#if defined(__aarch64__)
+        const int from_top = B0 + EqIn::NB - 1 - j;
+        if (from_top / 16 < EqIn::NB / 16) {
+          auto &group = groups[ph][from_top / 16];
+          group.index[group.count++] = 15 - from_top % 16;
+        }
+#endif
       }
   }
 };
@@ -105,11 +121,6 @@ inline void sincos_fast(float a, float &sn, float &cs) {  // through the half an
   sn = 2 * sh * ch, cs = 1 - 2 * sh * sh;
 }
 
-// (yr, yi)[i] = x[i] (re, im pairs) * (cr, ci)[i]
-void turn(const float *__restrict x, const float *__restrict cr, const float *__restrict ci, float *__restrict yr, float *__restrict yi, int n) {
-  for (int i = 0; i < n; i++) yr[i] = x[2 * i] * cr[i] - x[2 * i + 1] * ci[i], yi[i] = x[2 * i] * ci[i] + x[2 * i + 1] * cr[i];
-}
-
 // y[i] (re, im pairs) = (xr, xi)[i] * (cr, ci)[i]
 void turn_to(const float *__restrict xr, const float *__restrict xi, const float *__restrict cr, const float *__restrict ci, float *__restrict y, int n) {
   for (int i = 0; i < n; i++) y[2 * i] = xr[i] * cr[i] - xi[i] * ci[i], y[2 * i + 1] = xr[i] * ci[i] + xi[i] * cr[i];
@@ -134,6 +145,9 @@ void channel_gain(const float *h2r, const float *h2i, const float *cnt, float *a
   // atan2: the rotation is a square root of h2 / |h2|, and unwrapping keeps neighbouring angles within pi, so
   // neighbouring rotations within pi / 2 of each other: of the two roots, the one nearer the last
   // (everything per comb carrier is a plain float loop over all 112, so it vectorises)
+#if defined(__clang__) && defined(__aarch64__)
+#pragma clang loop vectorize_width(4)
+#endif
   for (int n = 0; n < 112; n++) {
     const float hr = cnt[n] > 0 ? h2r[n] / cnt[n] : 1.0f, hi = cnt[n] > 0 ? h2i[n] / cnt[n] : 0.0f;
     const float m = std::sqrt(hr * hr + hi * hi), c = m > 0 ? hr / m : 1.0f;
@@ -190,13 +204,14 @@ void channel_gain(const float *h2r, const float *h2i, const float *cnt, float *a
 
 }  // namespace
 
-FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas)
+FrontEnd::FrontEnd(double offset_hz, int avg_cycles, int antennas, bool correct_dc_notch, bool nano_540p90)
     : offset_hz_(offset_hz),
       avg_(4 * std::max(1, avg_cycles)),
       ants_(antennas == 2 ? 2 : 1),
+      nano_540p90_(nano_540p90),
       look_(avg_ / 2 - 1),
-      rs_(offset_hz),
-      rs_b_(offset_hz),
+      rs_(offset_hz, correct_dc_notch),
+      rs_b_(offset_hz, correct_dc_notch),
       rs_out_(4096 * 27 / 40 + 2),
       rs_out_b_(ants_ == 2 ? rs_out_.size() : 0),
       // (the second antenna's buffers are empty with one antenna, and the first's are allocated in the order they
@@ -361,6 +376,7 @@ void FrontEnd::eq_event(EqIn::Kind k) {
 }
 
 void FrontEnd::eq_apply(EqIn::Kind k) {
+  last_header_90_ = 0;
   if (k == EqIn::Unlock && in_frame_) dropped_++;
   in_frame_ = false, special_run_ = 0;
   have_start_ = have_odd_ = false, cycle_ = ANY_CYCLE, fly_ = 0;
@@ -372,6 +388,7 @@ void FrontEnd::eq_apply(EqIn::Kind k) {
 }
 
 void FrontEnd::unlock() {
+  ++timing_unlocks_;
   eq_event(EqIn::Unlock);
   locked_ = false;
   acq_from_ = uint64_t(std::max(0.0, sym_t_));
@@ -395,8 +412,7 @@ double FrontEnd::fft_symbol(double start) {
       std::copy(ring.data(), ring.data() + (at0 + N - RING), fft_buf_.data() + (RING - at0));
       x = fft_buf_.data();
     }
-    turn(reinterpret_cast<const float *>(x), cr_.data(), ci_.data(), fr_.data(), fi_.data(), N);
-    fft1024(fr_.data(), fi_.data(), tr_[a].data(), ti_[a].data());
+    fft1024_rotated(x, cr_.data(), ci_.data(), fr_.data(), fi_.data(), tr_[a].data(), ti_[a].data());
   }
   return 2 * M_PI * (frac - BACK) / N;  // the window is `frac - BACK` samples off the prefix's end
 }
@@ -483,29 +499,28 @@ void FrontEnd::track(const FrameFn &on_frame) {
       return;
     }
     // the band, with the ramp and exp(-i (c + g K)) in one turn: exp(i (A + B j)). Straight into the equalizer's
-    // EqIn; e, ex[antenna]: the same by bin
+    // EqIn, indexed from the first bin in the band.
     EqIn &in = eq_out_ ? eq_out_->emplace_back() : own_[sym_in_ % own_.size()];
     in.kind = EqIn::Symbol, in.sym = sym_in_, in.ants = uint8_t(ants_);
-    cf *const e = in.band - B0;
-    cf *const ex[2] = {e, ants_ == 2 ? in.band_b - B0 : nullptr};
+    cf *const ex[2] = {in.band, ants_ == 2 ? in.band_b : nullptr};
     {
       const int b0 = bin(-444), nb = bin(444) + 1 - b0, lo = N / 2 - b0;  // lo bins below the FFT's middle
       const double B = wph - g, A = -wph * (N / 2) - c - g * carrier(0);
       ramp(cr_.data(), ci_.data(), nb, A + B * b0, B);
       for (int x = 0; x < ants_; x++) {
-        float *o = reinterpret_cast<float *>(ex[x] + b0);
+        float *o = reinterpret_cast<float *>(ex[x]);
         turn_to(&tr_[x][N - lo], &ti_[x][N - lo], cr_.data(), ci_.data(), o, lo);
         turn_to(tr_[x].data(), ti_[x].data(), &cr_[lo], &ci_[lo], o + 2 * lo, nb - lo);
       }
     }
     if (good)
       for (int x = 0; x < ants_; x++)
-        for (int i = 0; i < 24; i++) pref_[x][i] += (ex[x][LAY.pil[i]] - pref_[x][i]) * (1.0f / 64);
+        for (int i = 0; i < 24; i++) pref_[x][i] += (ex[x][LAY.pil[i] - B0] - pref_[x][i]) * (1.0f / 64);
     // what each antenna's noise is, from the carriers that carry nothing: for the status, and with two antennas the
     // equalizer's weights
     for (int x = 0; x < ants_; x++) {
       float pw = 0;
-      for (int i = 0; i < LAY.n_hole; i++) pw += std::norm(ex[x][bin(LAY.hole[i])]);
+      for (int i = 0; i < LAY.n_hole; i++) pw += std::norm(ex[x][bin(LAY.hole[i]) - B0]);
       pw /= float(LAY.n_hole);
       noise_[x] = noise_[x] < 0 ? pw : noise_[x] + (pw - noise_[x]) * (1.0f / 64);
     }
@@ -529,9 +544,9 @@ void FrontEnd::track(const FrameFn &on_frame) {
     float best = -1;
     for (int b = 0; ask && b < 4; b++) {
       float pw[28], med = 0;  // the two middle values' sum, found by rank (counting vectorises, a sort does not)
-      for (int n = 0; n < 28; n++) pw[n] = std::norm(e[LAY.comb[b + 4 * n]]);
+      for (int n = 0; n < 28; n++) pw[n] = std::norm(ex[0][LAY.comb[b + 4 * n] - B0]);
       if (ants_ == 2)
-        for (int n = 0; n < 28; n++) pw[n] += std::norm(ex[1][LAY.comb[b + 4 * n]]);
+        for (int n = 0; n < 28; n++) pw[n] += std::norm(ex[1][LAY.comb[b + 4 * n] - B0]);
       for (int i = 0; i < 28; i++) {
         int rank = 0;
         for (int j = 0; j < 28; j++) rank += pw[j] < pw[i];  // (equal powers: the median may be off; it is only a vote)
@@ -546,7 +561,10 @@ void FrontEnd::track(const FrameFn &on_frame) {
     const int ph = int(((best_off - int(sym_in_ % 4)) % 4 + 4) % 4);
     win_ph_[sym_in_ % avg_] = uint8_t(ph);
     for (int x = 0; x < ants_; x++)
-      for (int n = ph; n < 112; n += 4) h2_sum_[x][n] += std::complex<double>(sq[x][n / 4] = ex[x][LAY.comb[n]] * ex[x][LAY.comb[n]]);
+      for (int n = ph; n < 112; n += 4) {
+        const cf pilot = ex[x][LAY.comb[n] - B0];
+        h2_sum_[x][n] += std::complex<double>(sq[x][n / 4] = pilot * pilot);
+      }
     for (int n = ph; n < 112; n += 4) h2_cnt_[n]++;
     sym_in_++;
     // the window holds symbols sym_in_ - avg_ .. sym_in_ - 1: the equalizer takes the one at its centre, with these
@@ -691,31 +709,50 @@ int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h
   // status's evm)
   // (no branches, the masks as 0 / 1 multipliers, so it vectorises; the error to the nearest level +-0.447 or
   // +-0.894 is |x| minus the level of |x|, the same square as the signed form)
-  float innerf = 0, err = 0;
+  float innerf = 0, err = 0, cross = 0, power = 0;
   for (int half = 0; half < 2; half++) {
     const float k = sc[half];
     for (int j = half ? mid : b0; j < (half ? end : mid); j++) {
       const float re = z[2 * j] * k, im = z[2 * j + 1] * k;
-      innerf += LAY.all_data_f[j] * float((re > -0.67f) & (re <= 0.67f) & (im > -0.67f) & (im <= 0.67f));  // level 1 or 2
       const float ar = std::abs(re), ai = std::abs(im);
+      const float mask = LAY.all_data_f[j];
+      if (nano_540p90_) {
+        cross += mask * (ar * ai);
+        power += mask * (re * re + im * im);
+      } else {
+        innerf += mask * float((re > -0.67f) & (re <= 0.67f) & (im > -0.67f) & (im <= 0.67f));
+      }
       const float er = ar - (ar > 0.67f ? 0.894f : 0.447f), ei = ai - (ai > 0.67f ? 0.894f : 0.447f);
-      err += LAY.all_data_f[j] * (er * er + ei * ei);
+      err += mask * (er * er + ei * ei);
     }
   }
   const int na = LAY.n_all_data;
   const float share = innerf / na;
-  inner_[s % INNER_WIN] = share;
-  if (s % INNER_EVERY == 0) {
-    float m[INNER_WIN];
-    std::copy(std::begin(inner_), std::end(inner_), m);
-    std::nth_element(m, m + INNER_WIN / 2, m + INNER_WIN);
-    inner_mid_ = m[INNER_WIN / 2];
+  // Nano 90 header and marker carriers cluster on the I and Q axes, while
+  // picture carriers have energy on both axes. The cross term separates
+  // them even when noise pushes headers across the inner-point threshold.
+  bool picture = cross > 0.30f * power;
+  if (!nano_540p90_) {
+    inner_[s % INNER_WIN] = share;
+    if (s % INNER_EVERY == 0) {
+      float m[INNER_WIN];
+      std::copy(std::begin(inner_), std::end(inner_), m);
+      std::nth_element(m, m + INNER_WIN / 2, m + INNER_WIN);
+      inner_mid_ = m[INNER_WIN / 2];
+    }
+    picture = share >= std::clamp(1.5f * inner_mid_ - INNER_CLEAN, INNER_MIN, INNER_MAX);
+  } else if (power == 0) {
+    special_run_ = 0;
+    dropped_ += in_frame_;
+    in_frame_ = false;
+    return 0;
   }
-  const bool picture = share >= std::clamp(1.5f * inner_mid_ - INNER_CLEAN, INNER_MIN, INNER_MAX), special = !picture;
   if (picture) {  // ofdm.py's constellation error: symbols with inner-ring points
     const double e = double(err) / na, a = evm_acc_;
     evm_acc_ = a >= 0 ? a + (e - a) / 256 : e;
   }
+
+  if (nano_540p90_) return frame_nano90(s, picture, ph, sc);
 
   // frames: ofdm.frame_starts (a run of 13 QPSK-like symbols, the frame starts 3 before it), then the picture
   // symbols' cells, thumb.picture_symbols / stream_bits
@@ -724,7 +761,7 @@ int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h
   // still have (a bit each; the long gap follows place 6): every header seen strikes those that do not fit the
   // symbols since the last start. With one place left the next frame is started on schedule when its header does
   // not show, for FLY_MAX frames in a row at most.
-  special_run_ = special ? special_run_ + 1 : 0;
+  special_run_ = picture ? 0 : special_run_ + 1;
   bool seen = special_run_ == 13 && s >= 15;
   const bool known = (cycle_ & (cycle_ - 1)) == 0;
   const uint64_t start = s - 15;
@@ -763,23 +800,7 @@ int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h
   if (!in_frame_ || s < frame_start_ + 17) return 0;
   frame_syms_++, frame_bad_ += err > BAD_SYM * na;
   frame_noise_ += share > INNER_NOISE, strip_syms_++, strip_noise_ += share > INNER_NOISE;
-  if (picture) {
-    // decisions (ofdm.decide) as the four stream bits of thumb.stream_bits, XORed with the pattern, for every
-    // carrier (no branches: vectorises); then this phase's data cells of them, from the highest carrier down
-    uint8_t c[N];
-    const uint8_t *gx = LAY.gx[ph];
-    for (int half = 0; half < 2; half++) {
-      const float k = sc[half];
-      for (int j = half ? mid : b0; j < (half ? end : mid); j++) {
-        const float re = z[2 * j] * k, im = z[2 * j + 1] * k;
-        c[j] = uint8_t((re > 0) | (im > 0) << 1 | ((re <= -0.67f) | (re > 0.67f)) << 2 | ((im <= -0.67f) | (im > 0.67f)) << 3) ^ gx[j];
-      }
-    }
-    const uint16_t *at = LAY.cell[ph];
-    const size_t n = std::min<size_t>(LAY.n_cell[ph], STREAM - n_cells_);
-    for (size_t i = 0; i < n; i++) cells_[n_cells_ + i] = c[at[i]];
-    n_cells_ += n;
-  }
+  if (picture) append_picture_cells(ph, sc, STREAM);
   if (s != frame_start_ + FRAME - 1) {
     // strips: the rows whose cells are all here, once there are enough of them. Not of a frame started without a
     // header: whether that one is a picture is known at its end only (below)
@@ -801,9 +822,84 @@ int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h
   return ROWS;
 }
 
+void FrontEnd::append_picture_cells(int ph, const float sc[2], size_t limit) {
+  const float *z = reinterpret_cast<const float *>(eq_.data());
+  constexpr int mid = bin(0), end = B0 + EqIn::NB;
+  // decisions (ofdm.decide) as the four stream bits of thumb.stream_bits, XORed with the pattern, for every
+  // carrier (no branches: vectorises); then this phase's data cells of them, from the highest carrier down
+  uint8_t c[N];
+  const uint8_t *gx = LAY.gx[ph];
+  for (int half = 0; half < 2; half++) {
+    const float k = sc[half];
+    for (int j = half ? mid : B0; j < (half ? end : mid); j++) {
+      const float re = z[2 * j] * k, im = z[2 * j + 1] * k;
+      c[j] = uint8_t((re > 0) | (im > 0) << 1 | ((re <= -0.67f) | (re > 0.67f)) << 2 | ((im <= -0.67f) | (im > 0.67f)) << 3) ^ gx[j];
+    }
+  }
+  const uint16_t *at = LAY.cell[ph];
+  const size_t n = std::min<size_t>(LAY.n_cell[ph], limit - n_cells_);
+  uint8_t *dst = cells_.data() + n_cells_;
+  size_t i = 0;
+#if defined(__aarch64__)
+  // Gather in descending order. The next group overwrites the unused bytes of each store.
+  for (int group = 0; group < EqIn::NB / 16 && n - i >= 16; group++) {
+    const auto &g = LAY.groups[ph][group];
+    const int base = end - 16 * (group + 1);
+    vst1q_u8(dst + i, vqtbl1q_u8(vld1q_u8(c + base), vld1q_u8(g.index)));
+    i += g.count;
+  }
+#endif
+  for (; i < n; i++) dst[i] = c[at[i]];
+  n_cells_ += n;
+}
+
+// R1 Nano 90 captures have a 35- or 36-symbol header run and picture markers
+// between headers. A frame's last picture symbol can lie just before the next
+// header even when it belongs to the next 284/285-symbol interval.
+int FrontEnd::frame_nano90(uint64_t sym, bool picture, int ph, const float sc[2]) {
+  constexpr int header_min = 28;
+  constexpr uint64_t frame_symbols = 284;
+  if (!picture) {
+    ++special_run_;
+    if (special_run_ != header_min) return 0;
+    if (last_header_90_) {
+      const auto periods = (sym - last_header_90_ + frame_symbols / 2) / frame_symbols;
+      if (periods > 1) missed_headers_90_ += periods - 1;
+    }
+    last_header_90_ = sym;
+    if (!in_frame_) return 0;
+    in_frame_ = false;
+    if (n_cells_ < NANO90_CELLS - 824) {
+      ++dropped_;
+      return 0;
+    }
+    ++frames_;
+    return NANO90_ROWS;
+  }
+  if (special_run_ >= header_min) {
+    in_frame_ = true;
+    frame_start_ = sym;
+    n_cells_ = 0;
+    row_out_ = 0;
+  }
+  special_run_ = 0;
+  if (!in_frame_) return 0;
+  if (sym - frame_start_ >= frame_symbols) {
+    in_frame_ = false;
+    ++dropped_;
+    return 0;
+  }
+  append_picture_cells(ph, sc, NANO90_CELLS);
+  if (n_cells_ < NANO90_CELLS) return 0;
+  // A complete picture can go out immediately, even if the next header fades.
+  in_frame_ = false;
+  ++frames_;
+  return NANO90_ROWS;
+}
+
 Status FrontEnd::status() const {
   const double evm = evm_acc_;
-  Status st{locked_, offset_hz_ + cfo_ + SP, drift_ / T * 1e6, evm >= 0 ? 10 * std::log10(evm) : 0.0, frames_, dropped_, {}, ants_};
+  Status st{locked_, offset_hz_ + cfo_ + SP, drift_ / T * 1e6, evm >= 0 ? 10 * std::log10(evm) : 0.0, frames_, dropped_, {}, ants_, timing_unlocks_.load(), missed_headers_90_.load()};
   for (int x = 0; x < ants_; x++) {
     const float sg = signal_[x], n = noise_[x];
     st.ant_snr_db[x] = locked_ && sg > 0 && n > 0 ? 10 * std::log10(sg / n) : 0.0f;

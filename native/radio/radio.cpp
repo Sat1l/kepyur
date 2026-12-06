@@ -14,7 +14,11 @@
 #include "stream88xx.h"
 #include "stream_cu.h"
 
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#else
 #include <sys/resource.h>
+#endif
 #include <unistd.h>
 
 namespace kp {
@@ -31,9 +35,15 @@ double thread_cpu_s() {
 }
 
 void boost_thread(const char *what, int nice) {
+#ifdef __APPLE__
+  const auto qos = nice < -10 ? QOS_CLASS_USER_INTERACTIVE : QOS_CLASS_USER_INITIATED;
+  const int rc = pthread_set_qos_class_self_np(qos, 0);
+  KP_LOGI("radio: %s thread QoS: %s", what, rc == 0 ? "ok" : "refused");
+#else
   const int tid = static_cast<int>(gettid());
   const int rc = setpriority(PRIO_PROCESS, tid, nice);
   KP_LOGI("radio: %s thread %d nice %d: %s", what, tid, nice, rc == 0 ? "ok" : "refused");
+#endif
 }
 
 namespace {
@@ -55,7 +65,8 @@ std::string jstr(const std::string &s) {
 }
 }  // namespace
 
-Radio::Radio(FrameSink frames) : _frames(std::move(frames)) {
+Radio::Radio(FrameSink frames, bool correct_hdz_dc_notch)
+    : _frames(std::move(frames)), _correct_hdz_dc_notch(correct_hdz_dc_notch) {
 #if KP_HDZ
   _on_cells = [this](const uint8_t *c, size_t n, int row0, int row1) { on_cells(c, n, row0, row1); };
 #endif
@@ -73,7 +84,7 @@ bool Radio::superspeed() const {
   return _superspeed;
 }
 
-void Radio::open(int fd) {
+void Radio::open(int fd, int bus, const std::string &port) {
   close();
   auto log = std::make_shared<Logger>();
   auto rx = std::make_unique<wsdr::Receiver>(log);
@@ -82,13 +93,16 @@ void Radio::open(int fd) {
   s.rate_sel = 1;  // 40 MS/s
   s.wide = true;
   s.agc = true;  // (the first tune sets the gain the system it is for wants)
-#ifndef __EMSCRIPTEN__  // (WebUSB reads are queued from JavaScript; not tried there)
+#ifdef __APPLE__
+  s.rate_sel = 5;  // 2.5 MS/s while connected and idle
+  s.depth = 64;
+#elif !defined(__EMSCRIPTEN__)  // WebUSB reads are queued from JavaScript.
   // 31 ms of queued USB reads at 40 MS/s: on a loaded Quest 3S the stream thread is away > 8 ms a few times a
   // minute and the default 256 (10 ms) then missed the chip's deadline (2026-11-24)
   s.depth = 768;
 #endif
   KP_LOGI("radio: opening adapter (%s)", fd >= 0 ? "Android fd" : "bus scan");
-  rx->open(wsdr::kPid8812bu, s, -1, {}, fd);
+  rx->open(wsdr::kPid8812bu, s, bus, port, fd);
   const auto caps = rx->caps();
   KP_LOGI("radio: %s, USB %s, fastest continuous rate %.1f MS/s", caps.chip.c_str(), caps.superspeed ? "3" : "2",
           wsdr::Receiver::rate_of(caps.min_rate_sel) / 1e6);
@@ -114,6 +128,8 @@ void Radio::open(int fd) {
     _dropped_at_watch = 0;
   }
   _fd = fd;
+  _bus = bus;
+  _port = port;
   _reopens = 0;
   _banks = 0;
   _dropped = 0;
@@ -143,7 +159,7 @@ bool Radio::reopen() {
   if (_stop) return false;
   const auto t0 = now_ms();
   try {
-    _rx->open(wsdr::kPid8812bu, _rx->settings(), -1, {}, _fd);
+    _rx->open(wsdr::kPid8812bu, _rx->settings(), _bus, _port, _fd);
     start_stream();
   } catch (const std::exception &e) {
     KP_LOGE("radio: reopen failed: %s", e.what());
@@ -236,6 +252,11 @@ void Radio::tune(double hz, int rate_sel, Kind kind) {
   {
     std::lock_guard<std::mutex> l(_m);
     s.agc = _gain_db < 0 || (_gain_db >= kGainAuto && kind == Kind::Analog);
+#ifdef __APPLE__
+    // Darwin tears down the posted USB reads at every retune. Use a short ring for a
+    // scan, but keep more reads in flight for sustained reception.
+    s.depth = _mode == Mode::Scan ? 128 : 768;
+#endif
     if (!s.agc) s.gain_db = _gain_db >= kGainAuto ? _agc.gain() : _gain_db;
     _gain_now = s.agc ? -1 : s.gain_db;
   }
@@ -251,14 +272,16 @@ void Radio::scan(int systems, double prefer_hz, Kind prefer_kind) {
   else if (_mode == Mode::Watch) _resume_hz = _watch_hz, _resume_kind = _watch_kind;
   else _resume_hz = 0;
   _scan_systems = systems & kBoth ? systems & kBoth : kBoth;
+  _watch_nano_540p90 = false;
   _mode = Mode::Scan;
   _mode_epoch++;
 }
 
-void Radio::watch(double hz, Kind kind) {
+void Radio::watch(double hz, Kind kind, bool nano_540p90) {
   std::lock_guard<std::mutex> l(_m);
   _watch_hz = hz;
   _watch_kind = KP_HDZ ? kind : Kind::Analog;
+  _watch_nano_540p90 = _watch_kind == Kind::Hdz && nano_540p90;
   _mode = Mode::Watch;
   _mode_epoch++;
 }
@@ -465,6 +488,13 @@ void Radio::dsp_loop() {
         _test_fs = wsdr::Receiver::rate_of(rate);
         KP_LOGI("radio: stream test at %.1f MS/s", _test_fs / 1e6);
         tune(5769e6, rate, Kind::Analog);
+#ifdef __APPLE__
+      } else if (mode == Mode::Idle) {
+        auto s = _rx->settings();
+        s.rate_sel = 5;
+        s.depth = 64;
+        _rx->set(s);
+#endif
       }
     }
     switch (mode) {
@@ -652,6 +682,7 @@ std::string Radio::status_json() {
     << ",\"watch_hz\":" << _watch_hz << ",\"watch_kind\":\"" << kind_name(_watch_kind) << "\",\"fs\":" << rs.fs
     << ",\"banks\":" << _banks.load() << ",\"dropped\":" << _dropped.load()
     << ",\"decode_dropped\":" << _ddropped.load() << ",\"restarts\":" << rs.restarts
+    << ",\"late_banks\":" << rs.late_banks << ",\"missing_packets\":" << rs.missing_packets
     << ",\"reopens\":" << _reopens.load() << ",\"usb_unstable\":" << (_faults.unstable(t) ? "true" : "false")
     << ",\"dsp_load\":" << _load << ",\"antennas\":" << _ants.load() << ",\"gain_db\":" << _gain_now
     << ",\"gain_auto\":" << (_gain_db >= kGainAuto ? "true" : "false")

@@ -47,14 +47,14 @@ class Radio {
 public:
   using Clock = std::chrono::steady_clock;
   // Frames of both systems: analog 720 x 484 / 576 with its standard, HDZero 960 x 720 with std = nullptr.
-  explicit Radio(FrameSink frames);
+  explicit Radio(FrameSink frames, bool correct_hdz_dc_notch = false);
   ~Radio();
   Radio(const Radio &) = delete;
   Radio &operator=(const Radio &) = delete;
 
   // fd >= 0: the adapter behind this usbfs fd (Android); fd < 0: the first 8812BU on the bus (desktop).
   // Blocking (~5 s chip bring-up). Throws std::exception with a user-presentable message.
-  void open(int fd);
+  void open(int fd, int bus = -1, const std::string &port = {});
   void close();
   bool is_open() const;
   bool superspeed() const;
@@ -66,7 +66,7 @@ public:
   // it is dropped and not watched.
   void scan(int systems = kBoth, double prefer_hz = 0, Kind prefer_kind = Kind::Analog);
   // Tune to hz and decode it as `kind`. Needs no scan and nothing has to be there.
-  void watch(double hz, Kind kind);
+  void watch(double hz, Kind kind, bool nano_540p90 = false);
   void stream_test(int rate_sel, double seconds);
   void idle();
   // End a scan now: watch what it has found so far (as when it finishes), else idle. No-op outside a scan.
@@ -185,8 +185,11 @@ private:
   uint64_t drops() const;  // every queue's, since open()
 
   FrameSink _frames;
+  const bool _correct_hdz_dc_notch;
   std::unique_ptr<wsdr::Receiver> _rx;
   int _fd = -1;                        // what open() was given, for reopen()
+  int _bus = -1;
+  std::string _port;
   std::mutex _rxm;                     // reopen() against close(): the receiver is not theirs at once
   std::atomic<uint64_t> _reopens{0};
   mutable std::mutex _m;  // mode, pilots, status fields below
@@ -194,6 +197,7 @@ private:
   uint64_t _mode_epoch = 0;  // bumped on every mode change; the DSP thread restarts its state
   double _watch_hz = 0, _req_hz = 0;
   Kind _watch_kind = Kind::Analog;
+  bool _watch_nano_540p90 = false;
   int _req_rate = 1;
   int _scan_systems = kBoth;
   double _resume_hz = 0;
@@ -363,6 +367,7 @@ private:
     uint64_t watch;  // which watch it belongs to (a new one builds a new front end)
     double shift;    // where the carrier was before the resampler moved it to 0 Hz (the front end's offset)
     Stamps ts;
+    bool nano_540p90;
   };
   static constexpr size_t kFrontEndQueue = 256;  // ~50 ms
   std::thread _frontend;
@@ -391,6 +396,7 @@ private:
   std::vector<std::vector<hdz::EqIn>> _epool;
   std::atomic<uint64_t> _edropped{0};
   double _eload = 0;  // under _m
+  bool _eq_nano_540p90 = false;  // equalizer thread, from the front end for the batch in hand
   Stamps _eq_ts{};    // equalizer thread: the batch in hand's
 
   // decode thread (and the helper it starts): picture streams from the equalizer, one per frame, or per strip of it
@@ -398,6 +404,7 @@ private:
     std::vector<uint8_t> cells;
     Stamps ts;
     int row0, row1;  // the picture rows to decode of it
+    bool nano_540p90;
   };
   static constexpr size_t kDecodeQueue = 4;  // frames (in strips: as many rows)
   std::thread _hdecoder;

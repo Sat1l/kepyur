@@ -1,5 +1,53 @@
 # Kepyur
 
+## What's different from the original
+
+This fork adds a native macOS receiver for one TP-Link Archer T3U Plus (`2357:0138`) and live HDZero Nano 90 decoding. It builds on Kepyur v0.0.2. The Android, Quest and web instructions from the original project follow below. [Upstream baseline](https://github.com/gilankpam/kepyur/tree/d805ed78b1d76bdc62dd8baff91afa691baf9f3b)
+
+### Run it on a Mac
+
+On Apple Silicon, install Apple's Command Line Tools and Homebrew, then run
+
+```sh
+git clone https://github.com/Sat1l/kepyur.git
+cd kepyur
+brew install cmake ninja pkg-config libusb
+./scripts/build-macos.sh
+open build/macos/Kepyur.app
+```
+
+The build targets macOS 14 or later, fetches the pinned receiver sources, builds the adapter firmware, bundles libusb and signs the app locally. The first build also fetches checksum-verified GNU binutils if a MIPS toolchain is needed. Reception runs locally.
+
+Connect the Archer over USB 3 and click **Connect**. Choose a signal under **Found channels**, or select the video mode, enter a channel or frequency, and click **Tune**. For a Nano 90 transmitting at 540p90 on R1, select **HDZero 540p90** and enter `R1` or `5658` MHz. **Preview** exercises the analog decoder and display with generated NTSC bars.
+
+### Receiver, decoder and output
+
+- **Reception.** The app combines the Archer's two receive paths on the tuned channel. It corrects the narrow dip near the receiver's tuning frequency before resampling. The adapter firmware skips expired sample banks, and the USB driver reports gaps so the receiver can resume after late transfers. A macOS activity assertion keeps capture scheduled when the viewer loses focus. [Pinned receiver changes](https://github.com/Sat1l/wifi-sdr/commit/f22a24df2b295aed840c18dce03eea48c2a86d03)
+- **HDZero.** The CPU resamples each antenna from 40 to 27 MS/s, synchronizes OFDM symbols, runs a 1,024-point FFT, combines the carriers and reconstructs the picture. The port integrates fumimatsu's Nano 90 picture layouts and extends them to live 540p90 framing and raw-sample replay. Apple Silicon optimizations cover the mixer and filter, FFT input rotation, carrier processing, block decoding and colour conversion. [Upstream PR #10](https://github.com/gilankpam/kepyur/pull/10) · [Decoder details](native/dsp/hdz/README.md)
+- **Playback.** **Low latency** displays the latest decoded frame immediately. **Stable** schedules frames with a 40 ms presentation buffer to smooth bursts in USB delivery. Both use the same receiver correction.
+- **OBS.** Enable **OBS Output**, add a **Syphon Client** source in OBS and select **[Kepyur] FPV Video**. Kepyur publishes the decoded frames directly. OBS Studio 32.1 was tested with its OpenGL renderer. Its Metal renderer can show a blank source.
+
+### What we tested
+
+Live tests used an M1 Pro MacBook Pro, a physical Archer T3U Plus and HDZero transmitters on R1 at 60 and 90 fps. We also exercised USB recovery, background capture with the transmitter off, synthetic NTSC preview, and Syphon output with the viewer hidden.
+
+We saved both antenna signals and replayed the same samples with Archer correction enabled. The table compares the builds immediately before and after the final resampler change. Timings are medians of four interleaved benchmark batches per build. Each batch takes the fastest of three in-memory decodes. USB capture and display latency are outside the timer.
+
+| R1 recording | Resampling | Full CPU decode | Output check |
+|---|---:|---:|---|
+| 540p90, 3 seconds | 0.550 → 0.409 s | 1.254 → 1.115 s | 269/269 frames byte-identical, zero reported drops |
+| 720p60, 5 seconds | 0.915 → 0.651 s | 2.162 → 1.902 s | 292/292 frames byte-identical, one reported drop in both builds |
+
+The resampler also produced identical samples across 80 combinations of tuning offset, correction setting and input chunk size. The HDZero unit checks and all eight desktop regression tests passed. To benchmark your own pair of R1 `.cs16` recordings, run
+
+```sh
+build/macos/hdz_replay r1.cs16 --b r1-b.cs16 --offset -2000000 --correct-dc-notch --540p90 --bench
+```
+
+Omit `--540p90` for the standard 720p60 feed. The sample offset above corresponds to an Archer tuned to 5660 MHz with the transmitter on 5658 MHz.
+
+---
+
 **Watch FPV video on your phone or Meta Quest, analog and HDZero, with a USB Wi-Fi adapter.**
 
 ![Scanning: live HDZero video on the left, the channels found so far on the right](docs/scanning.jpg)

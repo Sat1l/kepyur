@@ -63,6 +63,17 @@ void decode_garbage() {
   for (size_t i = 0; i < rgbx.size(); i += 4)
     grey += rgbx[i] == rgbx[i + 1] && rgbx[i] == rgbx[i + 2] && rgbx[i] >= 127 && rgbx[i] <= 129 && rgbx[i + 3] == 255;
   assert(grey == size_t(hdz::W) * hdz::H);
+
+  const auto &nano = hdz::NANO_540P90;
+  const size_t nano_bytes = size_t(nano.width) * nano.height * 4;
+  std::vector<uint8_t> whole(nano_bytes), split(nano_bytes, 0x55);
+  const int rows = (nano.height + 7) / 8;
+  for (size_t n : {size_t(0), nano.max_cells - 19, nano.max_cells}) {
+    nano.decode(cells.data(), n, whole.data());
+    nano.decode_rows(cells.data(), n, split.data(), rows - 1, rows, nullptr);
+    nano.decode_rows(cells.data(), n, split.data(), 0, rows - 1, nullptr);
+    assert(split == whole);
+  }
 }
 
 using cf = std::complex<float>;
@@ -78,8 +89,8 @@ std::vector<int16_t> tone(double hz, size_t pairs) {
   return iq;
 }
 
-std::vector<cf> resample(const std::vector<int16_t> &iq, size_t chunk, bool dc = false) {
-  hdz::Resampler r(OFFSET);
+std::vector<cf> resample(const std::vector<int16_t> &iq, size_t chunk, bool dc = false, bool correct_dc_notch = false) {
+  hdz::Resampler r(OFFSET, correct_dc_notch);
   if (dc) r.remove_dc();
   const size_t pairs = iq.size() / 2;
   std::vector<cf> out(pairs * 27 / 40 + 2 + pairs / chunk * 2);
@@ -151,6 +162,39 @@ void resampler() {
   }
 }
 
+void receiver_dc_notch() {
+  constexpr double hz = 26000, sample_rate = 40e6;
+  constexpr size_t pairs = 160000, settled = 60000;
+  const auto clean = tone(hz, pairs);
+  const auto delay = std::polar(1.0, -2 * M_PI * hz / sample_rate);
+  const auto notch = (1.0 - delay) / (1.0 - std::exp(-2 * M_PI * 39000 / sample_rate) * delay);
+  std::vector<int16_t> distorted(clean.size());
+  for (size_t i = 0; i < pairs; ++i) {
+    const auto sample = std::complex<double>(clean[2 * i], clean[2 * i + 1]) * notch;
+    distorted[2 * i] = int16_t(std::lround(sample.real() + 1800));
+    distorted[2 * i + 1] = int16_t(std::lround(sample.imag() - 2300));
+  }
+  const auto reference = resample(clean, 4096);
+  const auto baseline = resample(distorted, 4096, true);
+  const auto restored = resample(distorted, 4096, false, true);
+  const auto split = resample(distorted, 777, false, true);
+  assert(restored.size() == reference.size() && split.size() == reference.size());
+#if defined(__APPLE__) && defined(__aarch64__)
+  // Exercise both the vector mixer and buffers that end partway through a group.
+  assert(split == restored);
+  assert(resample(distorted, 1, false, true) == restored);
+#endif
+  double err_before = 0, err_after = 0;
+  for (size_t n = 0; n < restored.size(); ++n) {
+    assert(std::abs(restored[n] - split[n]) <= 1e-6f);
+    if (n >= settled) {
+      err_before += std::norm(baseline[n] - reference[n]);
+      err_after += std::norm(restored[n] - reference[n]);
+    }
+  }
+  assert(err_after < 0.04 * err_before);
+}
+
 void ramp() {  // against sin / cos, over the longest run the resampler asks for
   std::vector<float> cr(4096), ci(4096);
   hdz::ramp(cr.data(), ci.data(), 4096, 1.234, -0.311);
@@ -180,6 +224,13 @@ void fft() {
   }
   std::printf("fft: worst error against a direct DFT %.2e (values about 32)\n", worst);
   assert(worst < 1e-3);
+  // The tracking path mixes with a complex oscillator inside the first FFT pass.
+  std::vector<float> cos_phase(1024), sin_phase(1024), re(1024), im(1024), tr(1024), ti(1024);
+  hdz::ramp(cos_phase.data(), sin_phase.data(), 1024, 0.41, -0.035);
+  for (size_t n = 0; n < in.size(); ++n) x[n] = in[n] * cf(cos_phase[n], sin_phase[n]);
+  hdz::fft1024(x.data());
+  hdz::fft1024_rotated(in.data(), cos_phase.data(), sin_phase.data(), re.data(), im.data(), tr.data(), ti.data());
+  for (size_t n = 0; n < in.size(); ++n) assert(std::abs(x[n] - cf(tr[n], ti[n])) < 1e-3f);
   // DATA_CELL: 823 picture cells per symbol, 824 in pilot phase 3 (its scattered pilot falls in the centre gap)
   for (int p = 0; p < 4; p++) {
     int n = 0;
@@ -468,6 +519,7 @@ int main(int argc, char **argv) {
   blocks_garbage();
   decode_garbage();
   resampler();
+  receiver_dc_notch();
   antenna_prep();
   antenna_select();
   ramp();

@@ -1,6 +1,6 @@
 #include "cores.h"
 
-#ifndef __EMSCRIPTEN__
+#ifdef __linux__
 #include <sched.h>
 #endif
 
@@ -8,8 +8,8 @@
 
 namespace kp {
 
-#ifdef __EMSCRIPTEN__
-// a browser has no affinity calls and no cpufreq: every core alike, nothing pinned
+#if !defined(__linux__) || defined(__EMSCRIPTEN__)
+// Darwin schedules by QoS, and the browser has no CPU affinity API.
 int fastest_core(bool *alone) {
   if (alone) *alone = false;
   return -1;
