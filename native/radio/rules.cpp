@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 
 namespace kp {
 
@@ -22,6 +23,16 @@ void merge_pilots(std::vector<Pilot> &list, const std::vector<Pilot> &found) {
       return h.kind == Kind::Hdz && std::fabs(h.hz - a.hz) < 8e6 && h.seen_ms >= a.seen_ms - 60000;
     });
   }), list.end());
+  // ... and so is an HDZero sighting within 25 MHz of a better one of the same minute: that VTX's edge (its signal is
+  // 27 MHz wide, F1 and F2 are 20 apart, and the front end locks on the edge), not a second pilot
+  std::vector<bool> edge(list.size());
+  for (size_t i = 0; i < list.size(); i++)
+    for (const Pilot &h : list)
+      if (list[i].kind == Kind::Hdz && h.kind == Kind::Hdz && std::fabs(h.hz - list[i].hz) < 25e6 &&
+          h.evm_db < list[i].evm_db && std::llabs(h.seen_ms - list[i].seen_ms) < 60000)
+        edge[i] = true;
+  for (size_t i = list.size(); i-- > 0;)
+    if (edge[i]) list.erase(list.begin() + i);
   std::stable_sort(list.begin(), list.end(), [](const Pilot &a, const Pilot &b) {
     if (a.bars() != b.bars()) return a.bars() > b.bars();
     if (a.kind != b.kind) return a.kind == Kind::Hdz;
@@ -47,6 +58,17 @@ bool drop_gone(std::vector<Pilot> &list, double resume_hz, Kind resume_kind, int
   return true;
 }
 
+double analog_centre(double hz, double fs) {
+  const double c0 = std::round(hz / 5e6) * 5e6;
+  if (fs < 40e6) return c0;
+  double best = c0, err = 1e18;
+  for (int k = -3; k <= 3; k++) {
+    const double c = c0 + k * 5e6, e = std::fabs(std::fabs(hz - c) - kBeside40);
+    if (e < err) err = e, best = c;
+  }
+  return best;
+}
+
 void FaultWindow::add(int64_t now_ms) {
   t_.push_back(now_ms);
   while (t_.size() > 3) t_.pop_front();
@@ -57,15 +79,9 @@ bool FaultWindow::unstable(int64_t now_ms) const {
 }
 
 double GainControl::update(double rms) {
-  if (skip_) {
-    skip_ = false;
-    return gain_;
-  }
   if (rms >= kLow && rms <= kHigh) return gain_;
   const double want = 20 * std::log10(kTarget / std::max(rms, 1e-3));
-  const double g = std::clamp(gain_ + std::round(std::clamp(want, -kDown, kUp)), 0.0, max_);
-  skip_ = g != gain_;
-  return gain_ = g;
+  return gain_ = std::clamp(gain_ + std::round(std::clamp(want, -kDown, kUp)), 0.0, max_);
 }
 
 int snr_bars(float snr_db) { return snr_db >= 35 ? 4 : snr_db >= 25 ? 3 : snr_db >= 15 ? 2 : 1; }

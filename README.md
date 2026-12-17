@@ -2,7 +2,7 @@
 
 ## What's different from the original
 
-This fork adds a native macOS receiver for one TP-Link Archer T3U Plus (`2357:0138`) and live HDZero Nano 90 decoding. It builds on Kepyur v0.0.2. The Android, Quest and web instructions from the original project follow below. [Upstream baseline](https://github.com/gilankpam/kepyur/tree/d805ed78b1d76bdc62dd8baff91afa691baf9f3b)
+This fork adds a native macOS receiver for one TP-Link Archer T3U Plus (`2357:0138`) and live HDZero Nano 90 decoding. It tracks the last upstream revision before HDZero removal (8d4cc73). The Mac app shares the updated analog DSP and keeps this fork’s Nano 90 decoder, radio and pinned Archer driver. Other builds use upstream’s multi-mode HDZero receiver. The Android, Quest and web instructions from the original project follow below. [Upstream baseline](https://github.com/gilankpam/kepyur/tree/8d4cc732b6685929552ec60aa09b050910bb7b41)
 
 ### Run it on a Mac
 
@@ -23,7 +23,7 @@ Connect the Archer over USB 3 and click **Connect**. Choose a signal under **Fou
 ### Receiver, decoder and output
 
 - **Reception.** The app combines the Archer's two receive paths on the tuned channel. It corrects the narrow dip near the receiver's tuning frequency before resampling. The adapter firmware skips expired sample banks, and the USB driver reports gaps so the receiver can resume after late transfers. A macOS activity assertion keeps capture scheduled when the viewer loses focus. [Pinned receiver changes](https://github.com/Sat1l/wifi-sdr/commit/f22a24df2b295aed840c18dce03eea48c2a86d03)
-- **HDZero.** The CPU resamples each antenna from 40 to 27 MS/s, synchronizes OFDM symbols, runs a 1,024-point FFT, combines the carriers and reconstructs the picture. The port integrates fumimatsu's Nano 90 picture layouts and extends them to live 540p90 framing and raw-sample replay. Apple Silicon optimizations cover the mixer and filter, FFT input rotation, carrier processing, block decoding and colour conversion. [Upstream PR #10](https://github.com/gilankpam/kepyur/pull/10) · [Decoder details](native/dsp/hdz/README.md)
+- **HDZero.** The CPU resamples each antenna from 40 to 27 MS/s, synchronizes OFDM symbols, runs a 1,024-point FFT, combines the carriers and reconstructs the picture. The port integrates fumimatsu's Nano 90 picture layouts and extends them to live 540p90 framing and raw-sample replay. Apple Silicon optimizations cover the mixer and filter, FFT input rotation, carrier processing, block decoding and colour conversion. [Upstream PR #10](https://github.com/gilankpam/kepyur/pull/10) · [Decoder details](native/macos/archer/dsp/hdz/README.md)
 - **Playback.** **Low latency** updates HDZero 540p90 in strips when reception is clean. The lower rows hold the last accepted picture until new rows arrive. If a candidate with a preview is discarded, the viewer restores the last accepted picture. **Stable** schedules complete frames with a 40 ms presentation buffer to smooth bursts in USB delivery.
 - **Chroma repair.** Enable it in **Stable** to reduce isolated off-color blocks in HDZero 540p90. The receiver checks the surrounding blocks and the preceding accepted picture before changing color.
 - **Chroma denoise.** Enable it in either playback mode to reduce fine color grain in HDZero 540p90. It filters the chroma locally as rows decode.
@@ -63,7 +63,8 @@ eye on your own quad, with no goggles and no receiver module.
 ## What it does
 
 - **Analog and HDZero in one app.** One scan finds both: analog across the 5.8 GHz bands (NTSC and PAL, in
-  colour) and HDZero on R1–R8 (960 × 720, with the pilot's OSD drawn over the picture).
+  colour) and HDZero on Raceband and the Lowband (720p60, 540p90, 540p60 and 1080p30, at the VTX's 4:3 or 16:9, with
+  the pilot's OSD drawn over the picture).
 - **Meta Quest 3 / 3S.** An immersive mode with the picture fixed in front of you like goggles, over black or
   your room (passthrough). Adjust the picture size and distance to taste.
 - **Two antennas.** The adapter's two antennas are combined for a cleaner picture that holds through fades
@@ -139,8 +140,9 @@ Settings and the readout.
 
 How it works, how to build it, and the measurements behind it are in [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md).
 
-The analog decoder's weak-signal work and comb filter are [fpvDROID](https://github.com/Auburn/fpvDROID)'s, a fork of
-kepyur; its picture processing came from [Play RX](https://github.com/scerstt/PlayRX).
+The analog decoder's weak-signal work and comb filter, the analog gain, the repair of the adapter's blind spot,
+the choice of antenna on a weak signal, and the HDZero decoder as it is now (its modes, the whole last row, the
+VTX's picture shape) are [fpvDROID](https://github.com/Auburn/fpvDROID)'s, a fork of kepyur; its picture processing came from [Play RX](https://github.com/scerstt/PlayRX).
 
 Kepyur stands on [wifi-sdr](https://github.com/snokvist/wifi-sdr) and [devourer](https://github.com/OpenIPC/devourer),
 which turn the adapter's Wi-Fi chip into a software-defined radio.

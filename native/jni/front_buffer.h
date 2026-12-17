@@ -1,8 +1,15 @@
 // kepyur screen: front-buffer drawing. The window surface is made
 // single-buffered (EGL_KHR_mutable_render_buffer: the buffer queue in shared-buffer mode), so a frame is drawn
-// straight into the buffer the display scans out, with no queue and no compositor frame in between.
-// EGL_ANDROID_front_buffer_auto_refresh has the compositor take that buffer at every refresh, queued or not.
-// The price is tearing where the scan passes the drawing.
+// straight into the buffer the display scans out, with no queue and no compositor frame in between. Each swap after
+// that hands the compositor that one buffer again, with nothing to wait for, so that it and the display know it has
+// changed. The price is tearing where the scan passes the drawing.
+//
+// Not EGL_ANDROID_front_buffer_auto_refresh, where that can be helped (fpvDROID's finding, 7b215f0). With it, Android
+// drops every swap after the first (libgui's Surface::queueBuffer), and the compositor takes the buffer at every
+// refresh instead, but as a frame with nothing changed (no damage): a display that skips such frames holds the
+// picture until something else on the screen changes (a Pixel 10 Pro XL: the picture stood still until a tap). EGL
+// lets a driver do nothing at all on a single-buffered swap, though, so the first swaps are checked by the window's
+// frame number; where they do not reach the compositor, front-buffer drawing is started again with auto refresh.
 #pragma once
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
@@ -10,6 +17,7 @@
 #include <android/native_window.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <initializer_list>
 #include <utility>
@@ -19,7 +27,7 @@
 namespace kp {
 
 // All on the render thread. up() on a window; where it returns false, nothing of EGL is left on the window and the
-// caller draws as before (ANativeWindow_lock).
+// caller draws as before (ANativeWindow_lock). After a draw, swaps_lost(): up() again.
 class FrontBuffer {
 public:
   ~FrontBuffer() { down(); }
@@ -59,8 +67,18 @@ public:
       down();
       return false;
     }
+    // the window's frame number, to see the swaps reach the compositor (timestamps on, as fpvDROID's screen has them)
+    _next_id = has(_dpy, "EGL_ANDROID_get_frame_timestamps")
+                   ? reinterpret_cast<PFNEGLGETNEXTFRAMEIDANDROIDPROC>(eglGetProcAddress("eglGetNextFrameIdANDROID"))
+                   : nullptr;
+    if (_next_id) eglSurfaceAttrib(_dpy, _surf, EGL_TIMESTAMPS_ANDROID, EGL_TRUE);
+    // auto refresh once the swaps were lost, and where whether they reach the compositor cannot be seen (as before).
+    // Set either way: the window keeps it from a surface before this one.
+    const bool ask_refresh = _auto_refresh || frame_number() == 0;
     const bool refresh = has(_dpy, "EGL_ANDROID_front_buffer_auto_refresh") &&
-                         eglSurfaceAttrib(_dpy, _surf, EGL_FRONT_BUFFER_AUTO_REFRESH_ANDROID, EGL_TRUE);
+                         eglSurfaceAttrib(_dpy, _surf, EGL_FRONT_BUFFER_AUTO_REFRESH_ANDROID,
+                                          ask_refresh ? EGL_TRUE : EGL_FALSE) &&
+                         ask_refresh;
     // single-buffered from the next swap on: of a black screen
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -73,6 +91,10 @@ public:
       return false;
     }
     KP_LOGI("screen: front-buffer drawing on (compositor auto refresh %s)", refresh ? "on" : "off");
+    if (!ask_refresh) {  // from here on each swap should move the window's frame number on: see that it does
+      _frame0 = frame_number();
+      _unchecked = kChecks;
+    }
     return true;
   }
 
@@ -96,7 +118,10 @@ public:
     glScissor(0, sh - bottom, sw, bottom - top);  // (GL counts rows from the bottom)
     glDrawArrays(GL_TRIANGLES, 0, 3);
     glFinish();  // then it is in the buffer the display shows
-    if (eglSwapBuffers(_dpy, _surf)) return true;  // single buffer: tells the compositor it changed
+    if (eglSwapBuffers(_dpy, _surf)) {  // single buffer: tells the compositor it changed
+      swapped();
+      return true;
+    }
     KP_LOGW("screen: front-buffer draw failed (0x%x)", eglGetError());
     down();
     return false;
@@ -110,9 +135,37 @@ public:
     _surf = EGL_NO_SURFACE;
     _ctx = EGL_NO_CONTEXT;
     _tw = _th = 0;
+    _next_id = nullptr;
+    _lost = false;
+    _unchecked = 0;
   }
 
+  // The first swaps after up() did not reach the compositor (the frame number stayed where it was): the display may
+  // then show nothing new. up() again: from then on it asks for auto refresh.
+  bool swaps_lost() const { return _lost; }
+
 private:
+  static constexpr int kChecks = 8;  // swaps without the frame number moving that make them lost
+
+  // The number the window's next queued frame gets; 0: not known. A swap that reaches the compositor moves it on.
+  uint64_t frame_number() const {
+    EGLuint64KHR id = 0;
+    return _next_id && _next_id(_dpy, _surf, &id) ? id : 0;
+  }
+
+  void swapped() {
+    if (_unchecked == 0) return;
+    const uint64_t f = frame_number();
+    if (f != 0 && f != _frame0) {
+      _unchecked = 0;
+      KP_LOGI("screen: front-buffer drawing: each swap goes to the compositor");
+    } else if (--_unchecked == 0) {
+      _lost = _auto_refresh = true;
+      KP_LOGW("screen: front-buffer drawing: %d swaps did not reach the compositor (next frame %llu): again, with "
+              "auto refresh", kChecks, static_cast<unsigned long long>(f));
+    }
+  }
+
   static bool has(EGLDisplay dpy, const char *name) {
     const char *all = eglQueryString(dpy, EGL_EXTENSIONS);
     const size_t n = std::strlen(name);
@@ -161,6 +214,11 @@ private:
   EGLContext _ctx = EGL_NO_CONTEXT;
   EGLSurface _surf = EGL_NO_SURFACE;
   int _tw = 0, _th = 0;
+  PFNEGLGETNEXTFRAMEIDANDROIDPROC _next_id = nullptr;
+  bool _auto_refresh = false;  // the compositor takes the buffer at every refresh: once swaps were lost, for good
+  bool _lost = false;          // swaps_lost
+  int _unchecked = 0;          // swaps left to see the frame number move in (0: none are checked)
+  uint64_t _frame0 = 0;        // the window's next frame number once front-buffer drawing was on
 };
 
 }  // namespace kp

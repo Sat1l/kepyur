@@ -1,22 +1,14 @@
-// kepyur-hd native decoder: 40 MS/s IQ of an HDZero VTX -> 960 x 720 frames.
+// kepyur-hd native decoder: 40 MS/s IQ of an HDZero VTX -> its frames (960 x 720 at 60 fps; 720 x 536 at 90: mode.h).
 #pragma once
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <vector>
 
-namespace hdz {
-
-constexpr int W = 960, H = 720;
-constexpr int ROWS = 90, UNITS = 60, UNIT = 62;              // picture rows of 8 lines, units per row, cells per unit
-constexpr int NANO90_ROWS = 68;
-constexpr int NANO90_PREVIEW_ROWS = 20;
-constexpr size_t NANO90_CELLS = 198990;  // 67 complete rows of 45 units with 66 cells each
-constexpr size_t STREAM = size_t(89 * UNITS + 50) * UNIT;    // cells of picture in a 426-symbol frame
-
-}  // namespace hdz
-
+#include "blocks.h"
 #include "frontend.h"
+#include "mode.h"
 
 namespace hdz {
 
@@ -26,14 +18,16 @@ struct DecoderOptions {  // outside Decoder: GCC rejects `= {}` of a nested stru
   double offset_hz = -1.98e6;  // where the carrier sits in the input
   int avg_cycles = 8;          // scattered-pilot cycles the channel estimate averages
   int antennas = 1;            // 2: push takes the second antenna's samples too (FrontEnd)
-  bool correct_dc_notch = false;
-  bool nano_540p90 = false;
+  Band band = Band::Wide;      // the band (FrontEnd): the narrow is 540p60's
+  float hide = 0;              // blocks received badly are shown as they were before (blocks.h Hide: its limit); 0: none
+  float hide_colour = kHideColour;  // ... and a colour block by itself (Hide::colour)
 };
 
 class Decoder {
  public:
   using Options = DecoderOptions;
-  using FrameFn = std::function<void(const uint8_t *rgbx)>;  // W * H * 4 bytes, valid during the call
+  // mode.w * mode.h * 4 bytes, valid during the call
+  using FrameFn = std::function<void(const uint8_t *rgbx, const Mode &mode)>;
   explicit Decoder(Options o = {});
   Decoder(const Decoder &) = delete;  // the front end's callback points at this object: hold it by pointer
   Decoder &operator=(const Decoder &) = delete;
@@ -41,10 +35,15 @@ class Decoder {
   Status status() const { return fe_.status(); }
   const Osd &osd() const { return fe_.osd(); }  // the data link's state (same thread as push)
   Profile profile() const;  // seconds per stage so far
+  // The last frame's 8 x 8 halves past the hide's limit, over all of them (HideState::damaged_share); 0 without a Hide.
+  float damaged() const { return hidden_ && last_mode_ ? hidden_->damaged_share(*last_mode_) : 0.f; }
 
  private:
   FrontEnd fe_;
   std::vector<uint8_t> rgbx_;
+  std::optional<HideState> hidden_;  // Options::hide (none: 0): blocks.h Hide's memory, of the picture in rgbx_
+  float hide_, hide_colour_;
+  const Mode *last_mode_ = nullptr;
   const FrameFn *on_frame_ = nullptr;
   FrontEnd::FrameFn on_cells_;
   Profile prof_;  // blocks and colour

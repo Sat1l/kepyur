@@ -2,6 +2,75 @@
 
 ## Unreleased
 
+## v0.0.3 — 2026-12-15
+
+- **wifi-sdr on upstream main of 2026-12-15** (a79f701): the adapter frees a USB 3 stall itself once one has
+  been seen (an RX-DMA pulse from its onboard program), no USB 3 link sleep, and a bank judged late per data
+  packet. Run on a Quest 3S: analog R4 and HDZero R2, 6 minutes together, one stall restart (before the pulse was
+  armed); too short to call the Quest's stalls fixed.
+
+Not yet run on a phone, a Quest or an adapter:
+
+- **Quest: the latency figure read about 2.6 ms too high** at 120 Hz. It counted how long the headset takes to
+  show one of the app's own frames; the picture does not go that way, and the headset takes it later (measured on
+  a Quest 3S: 11.5 ms from its take to the panel lit, not 14.1). The picture is no sooner, only the figure is right.
+- **More from fpvDROID (2026-12-15)**, each change under its author's name:
+  - **Analog: a weak signal gets 30 dB of gain** (was 15): about 6 dB less receiver noise, snow turned into a
+    colour picture on fpvDROID's measurements. A strong one steps down after a second at the receiver's ceiling,
+    and the gain is back up at once when the signal collapses (a quad behind a wall).
+  - **Analog: a weak VTX a few MHz off the channel is acquired** and no longer drawn shifted to the left; no
+    coloured snow on a weak, filtered signal.
+  - **HDZero: more picture in a fade**: headers found in fades, a sample gap costs a frame instead of half a
+    second, 540p60 without its grid of wrong blocks, blocks received badly keep the picture before for a frame or
+    two instead of flashing, one antenna takes the adapter's offset out (a channel such as R2 that locked badly on
+    one antenna now does).
+  - **HDZero: less CPU** (the resampler in 16-bit floats on phones, a faster block decoder on arm64), and the front
+    end leaves the fastest core while a warm phone caps its clock.
+  - **HDZero Auto gain stops at 36 dB** and reads only samples taken at the gain in use.
+  - **Phone, Low latency: a picture that froze until a tap** on some phones (a Pixel 10 Pro XL) is fixed.
+- **Analog: about 2 dB more reach at the default rate.** The adapter's receive filter was 40 MHz wide where it
+  was meant to be 20, so noise and neighbours from beside the channel folded into the picture. Found and
+  measured by [fpvDROID](https://github.com/Auburn/fpvDROID); fixed in wifi-sdr. It needs a fixed gain, so:
+- **Analog: Auto gain no longer uses the chip's own gain control**, which stepped the gain thousands of times a
+  second on FM video (black streaks on a middling signal). Auto is now a fixed gain that drops only while a
+  transmitter is close enough to overload the adapter. fpvDROID's.
+- **Analog: fainter stripes after each sync and trails after OSD letters are gone** (the adapter's own DC
+  filter is undone: fpvDROID's Blind spot repair).
+- **Analog: no more grey flicker after a VTX power cycle** that only a channel change cleared (a signal locked
+  upside down is found again). fpvDROID's.
+- **Two antennas on Combine: a weak picture that only antenna B has is no longer lost** to antenna A's noise.
+  fpvDROID's.
+- **Late blocks of samples are dropped by the adapter's driver** instead of being used as they are (wifi-sdr's
+  own way now; the gap is filled so the picture stays in step).
+- **Blocks of samples the adapter sent half-written are blanked** instead of decoded (wifi-sdr now flags them),
+  as dropped ones are.
+- **Web: the USB reader is wifi-sdr's own now** (it took kepyur's and improved it): a reader that falls behind no
+  longer has its blocks overwritten, and 512 reads are kept queued at every rate.
+- **HDZero: the decoder is now fpvDROID's**, their fork of kepyur's with what kepyur lacked. Checked on the PC with
+  their synthetic transmitter and kepyur's recordings (all of which are 720p60); no mode has been run on a VTX
+  with this build:
+  - **The bottom right corner of the picture is picture.** Its last 8 lines right of column 800 were flat grey.
+  - **540p90 at full sensor (crop) and 1080p30** are decoded, beside 720p60 and the Nano 90's three formats.
+    The picture is the mode's own size (720 × 536, 1440 × 1080).
+  - **A VTX in a mode that cannot be shown is named**: "Can't show 720p50" in place of an endless search or a
+    picture of noise (720p50, 720p30, 1080p24).
+  - **The picture's shape follows the VTX**: 16:9 for a wide camera or 1080p30, 4:3 otherwise. On the Quest a
+    16:9 picture is as tall as the 4:3 one and wider.
+  - **The Lowband.** A scan also looks on L1–L8, E1, F1, F2 and F4, and manual tune offers L1–L8, E1 and F1 for
+    HDZero beside the rest. The scan's HDZero part visits 20 channels where it visited 8 and tries each in two
+    bands: about two and a half times as long in the simulator, not timed on an adapter. A VTX also seen, weakly,
+    on the channel 20 MHz beside its own (F1 and F2) is listed once.
+  - **The mode is always found by the app.** The debug options that forced one are gone (`kp_live --format`, the
+    web's HDZero format buttons).
+  - The Nano 90's 540p60 is received at 40 MS/s like the other modes (was 20).
+  - Fine texture is decoded at 0.7 of the strength kepyur used (fpvDROID's choice from their recordings: less
+    of a woven ripple over grass, leaves and sky), and colour is worked out for each pixel. Not compared on our
+    own pictures.
+  - **A cost on a weak signal:** on our recording of a fading signal, whose picture is speckled but watchable,
+    it shows 172 frames where the old decoder showed 184 (about 6 % fewer, spread over the recording). About
+    half of that is frames whose header noise made read as another mode, which the old one-mode decoder never
+    asked; the rest is not traced.
+
 ## v0.0.2 — 2026-12-05
 
 - **Analog keeps its picture on a weak signal.** Where the picture used to tear, drop fields and go to

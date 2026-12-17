@@ -37,6 +37,11 @@
         <div class="w200"><Segmented options={['Combine', 'Best']} selected={Math.max(modes.indexOf(app.settings.diversity), 0)} label="Diversity"
           onselect={(i) => app.setPref('diversity', modes[i])} /></div>
       </div>
+      <div class="row">
+        <div class="col"><div class="head"><b>Analog at 40 MS/s</b><span class="tag"><Icon name="chip" size={12} />More CPU</span></div>
+          <p>Analog only. The adapter receives twice as wide and tunes beside the channel, which keeps its blind spot out of the picture: cleaner at the edge of range. Needs a steady USB 3 link and more CPU; goes back to 20 MS/s by itself if the link cannot keep up.</p></div>
+        <Toggle label="Analog at 40 MS/s" checked={app.settings.rate40} onchange={(v) => app.setPref('rate40', v)} />
+      </div>
       <p class="sub foot">If the readout shows dropped frames, turn these off first.</p>
     {:else if page === 1}
       <h2>Link status</h2><p class="sub">Channel · frequency, signal A and B, FPS and latency.</p>
@@ -68,13 +73,6 @@
               {#if app.testLine}<p class="mono2">{app.testLine}</p>{/if}</div>
             <Button label="Run test" small disabled={app.testLine != null} onclick={() => app.startUsbTest()} />
           </div>
-          {#if debug}
-            <div class="row">
-              <div class="col"><div class="head"><b>Analog watch rate</b></div><p>From the next watch. 20 MS/s is the default.</p></div>
-              <div class="btns"><Button label="40 MS/s" small onclick={() => app.command('watchrate 1')} />
-                <Button label="20 MS/s" small onclick={() => app.command('watchrate 2')} /></div>
-            </div>
-          {/if}
         </div>
       {/if}
     {/if}

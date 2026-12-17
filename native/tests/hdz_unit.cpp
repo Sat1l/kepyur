@@ -8,9 +8,11 @@
 #include <cstring>
 #include <new>
 #include <random>
+#include <string>
 #include <type_traits>
 #include <vector>
 
+#include "band.h"
 #include "blocks.h"
 #include "datalink.h"
 #include "fft.h"
@@ -18,6 +20,12 @@
 #include "select.h"
 #include "hdz.h"
 #include "tables.h"
+
+// These checks are of 720p60 (mode.h), the mode of the recordings here
+namespace hdz {
+constexpr int W = k720p60.w, H = k720p60.h, ROWS = k720p60.rows, UNITS = k720p60.units, UNIT = int(k720p60.unit.cells());
+constexpr size_t STREAM = k720p60.stream();
+}  // namespace hdz
 
 // Global Constraints: nothing is allocated in push. Count operator new while a Decoder runs.
 static long g_news = 0;
@@ -39,14 +47,14 @@ void blocks_garbage() {
   for (int n = 0; n < 100000; n++) {
     for (auto &b : l) b = rng() & 1;
     for (auto &b : c) b = rng() & 1;
-    hdz::luma_coefficients(l, out);
-    hdz::chroma_coefficients(c, out);
+    hdz::luma_coefficients(l, out, hdz::k720p60.unit);
+    hdz::chroma_coefficients(c, out, hdz::k720p60.unit);
   }
   for (auto &b : l) b = 1;
   for (auto &b : c) b = 1;
-  hdz::luma_coefficients(l, out);
+  hdz::luma_coefficients(l, out, hdz::k720p60.unit);
   assert(out[0] == -63 * hdz::DC_STEP * 8);  // code 63 = (6, 8): brightness 6 ones, negative
-  hdz::chroma_coefficients(c, out);
+  hdz::chroma_coefficients(c, out, hdz::k720p60.unit);
 }
 
 // Review Focus 3: a random stream, an empty one and a short one decode without reading out of bounds.
@@ -54,26 +62,15 @@ void decode_garbage() {
   std::mt19937 rng(2);
   std::vector<uint8_t> cells(hdz::STREAM), rgbx(size_t(hdz::W) * hdz::H * 4);
   for (auto &c : cells) c = rng() & 15;
-  hdz::decode_frame(cells.data(), cells.size(), rgbx.data());
+  hdz::decode_frame(hdz::k720p60, cells.data(), cells.size(), rgbx.data());
   std::vector<uint8_t> few(cells.begin(), cells.begin() + 1000);  // exactly 1000 bytes: ASan sees a read past it
-  hdz::decode_frame(few.data(), few.size(), rgbx.data());
-  hdz::decode_frame(nullptr, 0, rgbx.data());
+  hdz::decode_frame(hdz::k720p60, few.data(), few.size(), rgbx.data());
+  hdz::decode_frame(hdz::k720p60, nullptr, 0, rgbx.data());
   // zero bits = luma code 0, whose three level-1 values are +512 (thumb gives grey 127..129, not flat 128)
   size_t grey = 0;
   for (size_t i = 0; i < rgbx.size(); i += 4)
     grey += rgbx[i] == rgbx[i + 1] && rgbx[i] == rgbx[i + 2] && rgbx[i] >= 127 && rgbx[i] <= 129 && rgbx[i + 3] == 255;
   assert(grey == size_t(hdz::W) * hdz::H);
-
-  const auto &nano = hdz::NANO_540P90;
-  const size_t nano_bytes = size_t(nano.width) * nano.height * 4;
-  std::vector<uint8_t> whole(nano_bytes), split(nano_bytes, 0x55);
-  const int rows = (nano.height + 7) / 8;
-  for (size_t n : {size_t(0), nano.max_cells - 19, nano.max_cells}) {
-    nano.decode(cells.data(), n, whole.data());
-    nano.decode_rows(cells.data(), n, split.data(), rows - 1, rows, nullptr);
-    nano.decode_rows(cells.data(), n, split.data(), 0, rows - 1, nullptr);
-    assert(split == whole);
-  }
 }
 
 using cf = std::complex<float>;
@@ -89,9 +86,8 @@ std::vector<int16_t> tone(double hz, size_t pairs) {
   return iq;
 }
 
-std::vector<cf> resample(const std::vector<int16_t> &iq, size_t chunk, bool dc = false, bool correct_dc_notch = false) {
-  hdz::Resampler r(OFFSET, correct_dc_notch);
-  if (dc) r.remove_dc();
+std::vector<cf> resample(const std::vector<int16_t> &iq, size_t chunk) {
+  hdz::Resampler r(OFFSET);
   const size_t pairs = iq.size() / 2;
   std::vector<cf> out(pairs * 27 / 40 + 2 + pairs / chunk * 2);
   size_t n = 0;
@@ -144,55 +140,21 @@ void resampler() {
     assert(part.size() == whole.size());
     for (size_t n = 0; n < whole.size(); n++) assert(std::abs(part[n] - whole[n]) <= 1e-6f);
   }
-  // remove_dc: antenna B's offset (file units, 2026-11-24) under the tone is gone once blocks have been seen, the
-  // tone is left as it was, and chunking changes nothing
+  // the adapter's offset: antenna B's (file units, 2026-11-24) under the tone is gone once blocks have been seen (the
+  // resampler always takes it out), the tone is left as it was, and chunking changes nothing
   auto off = iq;
   for (size_t i = 0; i < off.size(); i += 2) off[i] = int16_t(off[i] - 269), off[i + 1] = int16_t(off[i + 1] - 204);
-  const auto clean = resample(off, off.size(), true);
+  const auto clean = resample(off, off.size());
   assert(clean.size() == whole.size());
-  float worst = 0, left = 0;
-  const auto with = resample(off, off.size());
-  for (size_t n = 65536; n < whole.size(); n++) worst = std::max(worst, std::abs(clean[n] - whole[n])), left = std::max(left, std::abs(with[n] - whole[n]));
-  std::printf("resampler: offset of %.4f left in the output, with remove_dc %.5f\n", left, worst);
-  assert(left > 0.009f && worst < 0.0005f);
+  float worst = 0;
+  for (size_t n = 65536; n < whole.size(); n++) worst = std::max(worst, std::abs(clean[n] - whole[n]));
+  std::printf("resampler: offset of 269/204 left in the output as %.5f\n", worst);
+  assert(worst < 0.0005f);
   for (size_t chunk : {size_t(1), size_t(1000), size_t(65536)}) {
-    const auto part = resample(off, chunk, true);
+    const auto part = resample(off, chunk);
     assert(part.size() == clean.size());
     for (size_t n = 0; n < clean.size(); n++) assert(std::abs(part[n] - clean[n]) <= 1e-6f);
   }
-}
-
-void receiver_dc_notch() {
-  constexpr double hz = 26000, sample_rate = 40e6;
-  constexpr size_t pairs = 160000, settled = 60000;
-  const auto clean = tone(hz, pairs);
-  const auto delay = std::polar(1.0, -2 * M_PI * hz / sample_rate);
-  const auto notch = (1.0 - delay) / (1.0 - std::exp(-2 * M_PI * 39000 / sample_rate) * delay);
-  std::vector<int16_t> distorted(clean.size());
-  for (size_t i = 0; i < pairs; ++i) {
-    const auto sample = std::complex<double>(clean[2 * i], clean[2 * i + 1]) * notch;
-    distorted[2 * i] = int16_t(std::lround(sample.real() + 1800));
-    distorted[2 * i + 1] = int16_t(std::lround(sample.imag() - 2300));
-  }
-  const auto reference = resample(clean, 4096);
-  const auto baseline = resample(distorted, 4096, true);
-  const auto restored = resample(distorted, 4096, false, true);
-  const auto split = resample(distorted, 777, false, true);
-  assert(restored.size() == reference.size() && split.size() == reference.size());
-#if defined(__APPLE__) && defined(__aarch64__)
-  // Exercise both the vector mixer and buffers that end partway through a group.
-  assert(split == restored);
-  assert(resample(distorted, 1, false, true) == restored);
-#endif
-  double err_before = 0, err_after = 0;
-  for (size_t n = 0; n < restored.size(); ++n) {
-    assert(std::abs(restored[n] - split[n]) <= 1e-6f);
-    if (n >= settled) {
-      err_before += std::norm(baseline[n] - reference[n]);
-      err_after += std::norm(restored[n] - reference[n]);
-    }
-  }
-  assert(err_after < 0.04 * err_before);
 }
 
 void ramp() {  // against sin / cos, over the longest run the resampler asks for
@@ -224,13 +186,6 @@ void fft() {
   }
   std::printf("fft: worst error against a direct DFT %.2e (values about 32)\n", worst);
   assert(worst < 1e-3);
-  // The tracking path mixes with a complex oscillator inside the first FFT pass.
-  std::vector<float> cos_phase(1024), sin_phase(1024), re(1024), im(1024), tr(1024), ti(1024);
-  hdz::ramp(cos_phase.data(), sin_phase.data(), 1024, 0.41, -0.035);
-  for (size_t n = 0; n < in.size(); ++n) x[n] = in[n] * cf(cos_phase[n], sin_phase[n]);
-  hdz::fft1024(x.data());
-  hdz::fft1024_rotated(in.data(), cos_phase.data(), sin_phase.data(), re.data(), im.data(), tr.data(), ti.data());
-  for (size_t n = 0; n < in.size(); ++n) assert(std::abs(x[n] - cf(tr[n], ti[n])) < 1e-3f);
   // DATA_CELL: 823 picture cells per symbol, 824 in pilot phase 3 (its scattered pilot falls in the centre gap)
   for (int p = 0; p < 4; p++) {
     int n = 0;
@@ -248,7 +203,7 @@ void decoder_no_alloc(const char *rec) {
   std::fclose(f);
   hdz::Decoder dec;
   int frames = 0;
-  const hdz::Decoder::FrameFn on_frame = [&](const uint8_t *rgbx) { frames += rgbx[3] == 255; };
+  const hdz::Decoder::FrameFn on_frame = [&](const uint8_t *rgbx, const hdz::Mode &) { frames += rgbx[3] == 255; };
   const long before = g_news;
   for (size_t at = 0; at < 12000000; at += 30011) dec.push(&iq[2 * at], std::min<size_t>(30011, 12000000 - at), on_frame);
   std::printf("decoder: %d frames, %ld allocations in push\n", frames, g_news - before);
@@ -266,8 +221,8 @@ void push_resampled(const char *rec) {
   std::fclose(f);
   std::vector<std::vector<uint8_t>> a, b;
   hdz::FrontEnd fa(OFFSET), fb(OFFSET);
-  const hdz::FrontEnd::FrameFn to_a = [&](const uint8_t *c, size_t n, int, int) { a.emplace_back(c, c + n); };
-  const hdz::FrontEnd::FrameFn to_b = [&](const uint8_t *c, size_t n, int, int) { b.emplace_back(c, c + n); };
+  const hdz::FrontEnd::FrameFn to_a = [&](const uint8_t *c, size_t n, const hdz::Mode &, int, int) { a.emplace_back(c, c + n); };
+  const hdz::FrontEnd::FrameFn to_b = [&](const uint8_t *c, size_t n, const hdz::Mode &, int, int) { b.emplace_back(c, c + n); };
   for (size_t at = 0; at < PAIRS; at += CHUNK) fa.push(&iq[2 * at], std::min(CHUNK, PAIRS - at), to_a);
   hdz::Resampler rs(OFFSET);
   std::vector<cf> y(CHUNK * 27 / 40 + 2);
@@ -280,7 +235,7 @@ void push_resampled(const char *rec) {
   // and its two halves apart (two threads in the radio): push_sync's symbols through equalize, the same again
   std::vector<std::vector<uint8_t>> c;
   hdz::FrontEnd fc(OFFSET);
-  const hdz::FrontEnd::FrameFn to_c = [&](const uint8_t *p, size_t n, int, int) { c.emplace_back(p, p + n); };
+  const hdz::FrontEnd::FrameFn to_c = [&](const uint8_t *p, size_t n, const hdz::Mode &, int, int) { c.emplace_back(p, p + n); };
   hdz::Resampler rc(OFFSET);
   std::vector<hdz::EqIn> syms;
   std::vector<std::vector<hdz::EqIn>> spare;
@@ -311,9 +266,9 @@ void strips(const char *rec) {
   std::fclose(f);
   std::vector<std::vector<uint8_t>> whole, built;
   std::vector<uint8_t> one(size_t(hdz::W) * hdz::H * 4), pic(one.size());
-  const hdz::FrontEnd::FrameFn to_whole = [&](const uint8_t *c, size_t n, int row0, int row1) {
+  const hdz::FrontEnd::FrameFn to_whole = [&](const uint8_t *c, size_t n, const hdz::Mode &, int row0, int row1) {
     assert(row0 == 0 && row1 == hdz::ROWS);  // without strips: every frame at once
-    hdz::decode_frame(c, n, one.data());
+    hdz::decode_frame(hdz::k720p60, c, n, one.data());
     whole.push_back(one);
   };
   hdz::FrontEnd fa(OFFSET);
@@ -326,11 +281,11 @@ void strips(const char *rec) {
     int next = 0;
     size_t calls = 0;
     built.clear();
-    const hdz::FrontEnd::FrameFn to_built = [&](const uint8_t *c, size_t n, int row0, int row1) {
+    const hdz::FrontEnd::FrameFn to_built = [&](const uint8_t *c, size_t n, const hdz::Mode &, int row0, int row1) {
       assert(row0 == next && row1 > row0 && row1 <= hdz::ROWS);
-      // before the frame's last: a strip's rows, all their cells there, and out before another symbol (under 900 cells) came
-      if (row1 < hdz::ROWS) assert(n >= row1 * ROW && (k.toggle ? row1 - row0 >= k.rows : row1 - row0 == k.rows && n < row1 * ROW + 900));
-      hdz::decode_rows(c, n, pic.data(), row0, row1);
+      // before the frame's last: a strip's rows, and their cells alone (from row0's first: frontend.h)
+      if (row1 < hdz::ROWS) assert(n == (row1 - row0) * ROW && (k.toggle ? row1 - row0 >= k.rows : row1 - row0 == k.rows));
+      hdz::decode_rows(hdz::k720p60, c, n, pic.data() + size_t(row0) * 8 * hdz::W * 4, 0, row1 - row0);
       calls++;
       next = row1 < hdz::ROWS ? row1 : 0;
       if (!next) built.push_back(pic);
@@ -344,6 +299,41 @@ void strips(const char *rec) {
     const size_t each = hdz::ROWS / k.rows;  // strips in a frame
     assert(whole.size() >= 25 && (k.toggle ? calls > 3 * whole.size() && calls < 8 * whole.size() : calls == each * whole.size()));
     assert(built == whole && fb.status().frames == fa.status().frames && fb.status().dropped == fa.status().dropped);
+  }
+}
+
+// The watch's band check (band.h BandProbe, run while the front end has no lock) on a wide-band signal that noise
+// has buried, and on noise alone: stretch after stretch it never says the narrow band. (A watch moved to the narrow
+// band by a fade would lose a wide-band VTX until the next two stretches moved it back.)
+void band_stays_wide(const char *rec) {
+  constexpr size_t K = hdz::BandProbe::kPairs, STRETCHES = 150;  // 0.5 s
+  FILE *f = std::fopen(rec, "rb");
+  assert(f);
+  std::vector<int16_t> iq(2 * K * STRETCHES);
+  assert(std::fread(iq.data(), 4, K * STRETCHES, f) == K * STRETCHES);
+  std::fclose(f);
+  double p = 0;
+  for (size_t i = 0; i < 2 * K; i++) p += double(iq[i]) * iq[i];
+  p /= K;  // the signal's power (its own noise in it: r1-g12 is 25 dB over it)
+  std::mt19937 rng(11);
+  // signal over noise inside the signal's 23 MHz: 6 dB (the decoder's lock ends about there), 0, -6; then noise alone
+  for (const double snr : {6.0, 0.0, -6.0, -99.0}) {
+    const float sd = float(std::sqrt(p / std::pow(10, std::max(snr, -6.0) / 10) * 40e6 / 23e6 / 2));
+    std::normal_distribution<float> nd(0, sd);
+    std::vector<int16_t> x(2 * K);
+    hdz::BandProbe probe;
+    int moved = 0;
+    double narrow_most = 0;
+    const auto at = [&](size_t i) { return std::complex<float>(x[2 * i], x[2 * i + 1]); };
+    for (size_t k = 0; k < STRETCHES; k++) {
+      for (size_t i = 0; i < 2 * K; i++)
+        x[i] = int16_t(std::clamp((snr > -99 ? float(iq[2 * K * k + i]) : 0.f) + nd(rng), -32767.f, 32767.f));
+      moved += probe.check(hdz::Band::Wide, x.data()) != hdz::Band::Wide;
+      narrow_most = std::max(narrow_most, hdz::prefix_score(K, hdz::Band::Narrow, at));
+    }
+    std::printf("band check, %s: said narrow %d times of %zu, the narrow band's score at most %.3f\n",
+                snr > -99 ? (std::to_string(int(snr)) + " dB").c_str() : "noise alone", moved, STRETCHES, narrow_most);
+    assert(moved == 0);
   }
 }
 
@@ -514,12 +504,11 @@ void antenna_select() {
 }
 
 int main(int argc, char **argv) {
-  static_assert(hdz::STREAM == 334180);
+  static_assert(hdz::STREAM == 334800);  // 90 whole rows (kepyur before 2026-12-10: 334180, the last row short)
   assert(hdz::W == 960 && hdz::H == 720 && hdz::ROWS * 8 == hdz::H && hdz::UNITS * 16 == hdz::W);
   blocks_garbage();
   decode_garbage();
   resampler();
-  receiver_dc_notch();
   antenna_prep();
   antenna_select();
   ramp();
@@ -528,6 +517,7 @@ int main(int argc, char **argv) {
   if (argc > 1) decoder_no_alloc(argv[1]);
   if (argc > 1) push_resampled(argv[1]);
   if (argc > 1) strips(argv[1]);
+  if (argc > 1) band_stays_wide(argv[1]);
   std::puts("unit ok");
   return 0;
 }

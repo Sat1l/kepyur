@@ -15,8 +15,8 @@ fun nearestChannel(list: List<Channel>, mhz: Double): Channel? =
 fun channelLabel(name: String, mhz: Double): String =
     (if (name.isBlank()) "" else "$name · ") + "${mhz.roundToLong()} MHz"
 
-// The channels HDZero transmits on.
-fun hdzeroUses(name: String) = Regex("R[1-8]").matches(name) || name == "F2" || name == "F4"
+// The channels an HDZero VTX can be set to: Raceband, the Lowband, E1, F1, F2, F4 (the radio's kHdzChannels).
+fun hdzeroUses(name: String) = Regex("[LR][1-8]").matches(name) || name in setOf("E1", "F1", "F2", "F4")
 
 data class Tuned(val hz: Double, val kind: Int)
 

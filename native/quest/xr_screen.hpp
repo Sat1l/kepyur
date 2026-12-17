@@ -27,10 +27,11 @@ class XrScreen {
     // Passthrough around the picture or black, how wide the picture is in the view (degrees) and
     // how far (m); from the next frame.
     void set_view(bool passthrough, float size_deg, float distance_m);
-    // The camera's rate (pictures a second, 0: not known): the headset's refresh follows it.
-    void follow_video(int fps);
-    // From a picture posted to its layer until the panel lights it (ms, an estimate; 0 before the first
-    // frame): the latency's "screen" stage.
+    // The camera's rate (pictures a second, 0: not known): the headset's refresh follows it. wide: its
+    // picture is 16:9, not 4:3 (view_size.hpp).
+    void follow_video(int fps, bool wide);
+    // From a picture posted to its layer until the panel lights it (ms, from one headset's measurement; 0 before
+    // the first frame): the latency's "screen" stage.
     float screen_ms() const;
     // The left hand pinched with its palm toward the eyes, or the left controller's menu button:
     // true once per gesture or press.

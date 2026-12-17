@@ -41,6 +41,9 @@ export function makePrefs(storage) {
   return {
     get comb() { return bool('comb', false); },
     set comb(v) { write('comb', !!v); },
+    /** Analog at 40 MS/s, the chip tuned beside the channel (off: 20 MS/s) */
+    get rate40() { return bool('rate40', false); },
+    set rate40(v) { write('rate40', !!v); },
     /** "combine" | "best" */
     get diversity() { return diversityFrom(read('diversity') ?? null, null); },
     set diversity(v) { write('diversity', v); },

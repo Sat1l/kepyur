@@ -3,7 +3,7 @@
 
     check_frontend.py HDZ_REPLAY NAME...    cells of every frame both find, notch carriers 64-80 counted apart
     check_frontend.py --partial HDZ_REPLAY  r1-g12 cut in the middle of frames: no frame from a partial picture
-    check_frontend.py --e2e HDZ_REPLAY      --frames equals --from-bits of the same run's --bits, byte for byte
+    check_frontend.py --lastrow HDZ_REPLAY  the last picture row is whole (its last 10 units are picture, not grey)
     check_frontend.py --chunks HDZ_REPLAY   push in chunks of 1, 4097 and 65536 pairs: identical frames
     check_frontend.py --noise HDZ_REPLAY    VTX off (off-r1): no lock, no frame, exit 0
     check_frontend.py --offset HDZ_REPLAY   r1-g12 at a +3 MHz wrong offset: no lock, no frame
@@ -28,7 +28,8 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPIKE = os.environ.get("KEPYUR_HDZ_SPIKE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "kepyur-hd", "spike")
 REF = os.path.join(SPIKE, "out", "ref")
-STREAM = 334180
+STREAM = 334180  # the cells the reference has: 89 rows and 50 units of the 90th
+WHOLE = 334800   # a 720p60 frame of the tool's --bits: 90 whole rows
 NOTCH = (64, 80)
 SELF = {"colours": 0.96642, "gratings-22": 0.99558}  # python_self.py, 2026-11-20 (r1-g12: 0.99994)
 MEASURED = {  # native decoder, 2026-11-20: (mean, worst frame), cells equal outside the notch
@@ -43,7 +44,7 @@ def run(tool, name, *extra):
         out = os.path.join(tmp, "bits")
         r = subprocess.run([tool, os.path.join(SPIKE, "rec", name + ".cs16"), "--bits", out, *extra],
                            check=True, capture_output=True, text=True)
-        return np.fromfile(out, np.uint8).reshape(-1, STREAM), r.stdout.strip()
+        return np.fromfile(out, np.uint8).reshape(-1, WHOLE)[:, :STREAM], r.stdout.strip()
 
 
 def reference(name):
@@ -126,15 +127,14 @@ def frames(tool, rec, *extra):
     return r.stdout, r.stderr.decode().strip()
 
 
-def e2e(tool):
-    with tempfile.TemporaryDirectory() as tmp:
-        bits = os.path.join(tmp, "bits")
-        subprocess.run([tool, os.path.join(SPIKE, "rec", "r1-g12.cs16"), "--bits", bits], check=True, capture_output=True)
-        want = subprocess.run([tool, "--from-bits", bits], check=True, capture_output=True).stdout
+def last_row(tool):
+    """The picture's last 8 lines right of column 800 (the 90th row's last 10 units) are picture, not grey: their
+    cells come with the next frame's first symbols (kepyur before 2026-12-10 left them out: 3 distinct values)."""
     got, status = frames(tool, "r1-g12")
-    good = len(got) > 0 and got == want
-    print(f"e2e: {status} | {len(got) // (960 * 720 * 4)} frames, {'same' if good else 'DIFFERENT'} as --from-bits of --bits")
-    return good
+    pic = np.frombuffer(got, np.uint8).reshape(-1, 720, 960, 4)[10:, 712:, 800:, :3]
+    values = len(np.unique(pic))
+    print(f"last row: {status} | {len(pic)} frames, {values} distinct values in its last 10 units")
+    return len(pic) > 50 and values > 50
 
 
 def chunks(tool):
@@ -148,7 +148,8 @@ def chunks(tool):
 def pipe(tool):
     want, _ = frames(tool, "r1-g12", "--seconds", "0.3")
     cat = subprocess.Popen(["cat", os.path.join(SPIKE, "rec", "r1-g12.cs16")], stdout=subprocess.PIPE)
-    r = subprocess.run([tool, "/dev/stdin", "--frames", "--seconds", "0.3"], stdin=cat.stdout, capture_output=True)
+    # (--band: without it the tool reads the recording's start twice, to tell the band, which a pipe cannot give)
+    r = subprocess.run([tool, "/dev/stdin", "--band", "27", "--frames", "--seconds", "0.3"], stdin=cat.stdout, capture_output=True)
     cat.stdout.close(), cat.kill(), cat.wait()
     good = r.returncode == 0 and len(want) > 0 and r.stdout == want
     print(f"pipe: exit {r.returncode} {r.stderr.decode().strip()} | {len(r.stdout) // (960 * 720 * 4)} frames, "
@@ -175,7 +176,7 @@ def timeline(tool):
 
 
 if __name__ == "__main__":
-    modes = {"--pipe": pipe, "--timeline": timeline, "--partial": partial, "--e2e": e2e, "--chunks": chunks, "--noise": lambda t: no_lock(t, "off-r1"),
+    modes = {"--pipe": pipe, "--timeline": timeline, "--partial": partial, "--lastrow": last_row, "--chunks": chunks, "--noise": lambda t: no_lock(t, "off-r1"),
              "--offset": lambda t: no_lock(t, "r1-g12", "--offset", "1.0e6")}
     if sys.argv[1] in modes:
         sys.exit(0 if modes[sys.argv[1]](sys.argv[2]) else 1)

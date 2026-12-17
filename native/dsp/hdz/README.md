@@ -1,4 +1,4 @@
-# kepyur-hd native decoder
+# HDZero decoder
 
 > These are kepyur-hd's notes as they stood when it was merged into kepyur (2026-11-30); the measurements hold,
 > the paths and names are that project's. Here: `dsp/` is `native/dsp/hdz/`, its radio is
@@ -6,6 +6,49 @@
 > `kp_live --kind hdz` / `kp_sim`, `HDZ_SIM_*` are `KP_SIM_*`, the build directory is `build/desktop`
 > (`scripts/build-desktop.sh`), the tests `ctest -L kp` there, and `spike/` stayed in the kepyur-hd directory
 > (`-DKEPYUR_HDZ_SPIKE=`).
+
+## From 2026-12-10: fpvDROID's decoder
+
+The code in this directory is now [fpvDROID](https://github.com/Auburn/fpvDROID)'s `native/dsp/hdz` at `565a8b6`,
+file for file: their fork of this decoder, which had since taken kepyur's weak-signal fix, strips and Nano 90 formats
+and added what kepyur lacked. Their notes on it are their `native/dsp/hdz/README.md` and `patches/`; everything
+below this section describes kepyur's decoder before the swap (the front end's working, the measurements and the
+radio's notes still hold; `Format`, `PictureLayout`, `detect.h`, `--format`, `--msps`, `--picture`, `--from-bits`
+and `--coef-from-bits` are gone).
+
+What changed for kepyur:
+
+- **Modes** (`mode.h`): 720p60, 540p90 crop, 1080p30, 960x720p60, 540p90, 540p60. The decoder reads the mode from
+  each frame's header and from the status packet; nothing forces one. Each frame comes with its `Mode`, whose
+  `w` x `h` is the picture (960 x 720, 720 x 536, 1440 x 1080). A mode the status packet names that is not one of
+  these (720p50 and the like) gives no frames: `Status::held`, `undecoded_mode()`.
+- **The whole last row**: a frame's last cells come in the next frame's first symbols (`TAIL_END`). A 720p60 frame
+  is 334800 cells (90 rows), not 334180; `r1-g12`'s last 8 lines right of column 800 were flat grey (3 distinct
+  values) and are picture (181).
+- **The band** (`band.h`): the front end is built for the wide band (27 MS/s) or the narrow (17, 540p60), both from
+  a 40 MS/s input. kepyur received the narrow band at 20 MS/s.
+- **Strips**: a strip's callback carries its own rows' cells, from its first row's first, not the frame's so far.
+- **The picture's look**: luma coefficients 8 to 31 on 0.7 of the step, colour evaluated at each pixel. Frames no
+  longer equal the Python reference's to the pixel, so `blocks_coef`, `blocks_rgb`, `hdz_picture`, `hdz_format` and
+  `e2e` are gone. The picture stream is still checked against the reference cell for cell (`frontend`, `--bits`).
+
+Checks, 2026-12-10 (PC): fpvDROID's own on their synthetic transmitter (`ctest -R '^hdz$'`, `tests/hdz_tests.cpp`
+without the four that need their radio): 387 checks, 0 failed. kepyur's on its recordings, numbers as before the
+swap except where said: `frontend`, `partial`, `chunks`, `noise`, `offset`, `timeline`, `pipe`, `stress`,
+`datalink`, `overload`, `antennas`, `unit` pass unchanged; `lastrow` is new (above).
+
+One number went down: `weak`'s fade recording `phone-124122` (EVM -7 dB) gives 172 frames where kepyur's decoder
+gave 184, about 6 % fewer. Its picture is watchable (scattered wrong blocks, a band of noise now and then: the "no
+usable picture either way" further down is wrong), and the loss is spread over the recording: per half second, old
+and new, 19/18, 21/19, 29/29, 9/10, 28/27, 27/26, 25/24, 16/10. Cause, half known: in a scratch build 12 frames are
+given up because their header was read as another mode than the VTX's (`FrontEnd::frame_symbol`), which kepyur's
+one-mode decoder never asked; with that give-up taken out the count is 178, not 184, so the other 6 go elsewhere in
+the frame rules, not traced. The decoder is left as fpvDROID's; the check holds it at 172 (the replay is the same
+every run; it was a floor of 175).
+
+Speed, `hdz_replay r1-g12.cs16 --bench`, same PC, before and after: 2.8 and 2.9 x real time; resample 0.222 and
+0.218 s, sync + FFT 0.098 and 0.096, equalize + demap 0.123 and 0.125, block decode 0.179 and 0.171, colour 0.057
+and 0.057. Not measured on the phone or the Quest.
 
 C++20 library that turns 40 MS/s IQ samples of an HDZero VTX into 960 × 720 RGBX frames, and the desktop
 tool `hdz_replay` that runs it over `.cs16` recordings. A port of the Python spike (`spike/thumb.py`,
@@ -31,8 +74,40 @@ samples ─▶ front end (dsp/frontend) ─▶ picture stream, 1 byte per cell �
 | `540p60` | 720 × 540 | 22, 22, 9, 9 |
 
 Supply the cells of a single frame without headers or inter-frame padding. Missing cells decode as zeros.
-Only the first four lines of the last block row are visible at 540p. The live Mac receiver and IQ replay support Nano 90 framing when HDZero 540p90 is selected.
-Use `--540p90` for the replay tool. The fixed-size `--from-bits` reader uses the original 62-cell 720p layout.
+Only the first four lines of the last block row are visible at 540p.
+Fixed-size `--from-bits` dumps still use the original 62-cell 720p layout.
+
+## HDZero format selection
+
+The apps pick the format themselves (Auto); there is no setting. A format can be forced for debugging with
+`kp_live --format` or the web app's `?debug` Developer tools (until reload).
+720p60 is standard HDZero, 62 cells per unit. Nano 720 is the Nano 90's 56-cell 960 × 720p60 layout.
+Both use the original 426-symbol timing and 40 → 27 MS/s resampling.
+540p90 uses 40 → 27 MS/s and 540p60 uses 20 → 17 MS/s. These modes wait for observed
+headers and read 284 or 268 symbols. Extra payload at a frame boundary is not recovered,
+so the bottom of the picture can still be incomplete.
+
+Auto starts in 720p60 on the tuned channel. While the data link is absent, two matching
+cyclic-prefix measurements can change the bandwidth. A change back to Wide initially
+restores 720p60. Two matching, checksum-valid VTX status packets select the layout.
+The [firmware table](https://github.com/hd-zero/hdzero-vtx/blob/ddb7c356b3740f38c84c1974c1d17b07ec495381/src/msp_displayport.c#L469-L495)
+maps `0xee` to 540p90, `0x33` to 540p60, `0x55` to Nano 720 and `0x99` to
+standard 720p60. The firmware also uses `0x99` as its fallback. Other codes, including
+540p90 crop, leave the layout unchanged. Force a format (above) if status is missing
+or ambiguous. Format changes interrupt decoding. A sample-rate change ends an IQ recording.
+
+Examples for an R2 watch and a zero-offset Narrow recording are below.
+
+```
+kp_live --watch 5695 --kind hdz --antennas best
+hdz_replay rec.cs16 --format 540p60 --msps 20 --offset 0 --frames > frames.rgbx
+```
+
+IQ replay uses an explicit format and defaults to `720p60` at 40 MS/s. A 540p60
+recording can be replayed at either 40 or 20 MS/s. For Nano formats, `--bits` pads
+each picture to the full block grid. Split the dump at 302400, 201960 or 189720 bytes
+per frame for `nano720`, `540p90` or `540p60` respectively before using `--picture`.
+The `hdz_format` and `hdz_picture` tests run without external recordings.
 
 ## Build and test
 
@@ -48,6 +123,8 @@ nix-shell --run 'cd spike && python3 export_ref.py r1-g12 colours gratings-22 ed
 ```
 
 `spike/gen_tables.py` writes `dsp/tables.cpp` (checked in) from the Python's tables and `spike/xor_pattern.npy`.
+`ZIGZAG` is kept out of it: it is a constant in `tables.h` (the inverse DCT's sums are written out over it), to be
+taken out of a `tables.cpp` made anew.
 
 `ffmpeg` / `ffplay` from the user profile need `LD_LIBRARY_PATH` unset on this PC.
 
@@ -543,9 +620,10 @@ above uses. `FrontEnd(offset, avg, 2)` / `hdz_replay --b` decode the two togethe
   common: one set of loops, driven by the sum of both antennas' prefix correlation and continual pilots (each pilot
   over its own antenna's reference). A second resampler, ring, FFT and channel window for B.
 - The equalizer finds each antenna's channel from its own scattered pilots, equalizes each, and averages the two
-  per carrier weighted by |h|² / noise (maximal-ratio combining). The noise is each antenna's power on the empty
-  centre carriers. A channel from squared pilots has a sign of its own: B's sign against A's, per band half, is
-  the one that makes the two equalized halves agree.
+  per carrier weighted by |h|² / noise (maximal-ratio combining, `mrc.h`: the weights worked out with the gains,
+  once per pilot cycle). The noise is each antenna's power on the empty centre carriers. A channel from squared
+  pilots has a sign of its own: B's sign against A's, per band half, is the one that makes the two equalized halves
+  agree.
 
 Recordings of 2026-11-24 (T4U on the PC, R2, gain 30, VTX 3 m away behind things; `spike/rec/ab-r2-*`), frames
 decoded, `--offset 0`:
@@ -913,7 +991,13 @@ them for continuous 40 MS/s on the 8822B):
   once it has caught up, about 40 µs a bank. More than 250 in a row is a link that cannot carry the rate: a
   fault as before, so a caller's lower rate still comes.
 
-The status lines count them (`late banks N, missing packets N`, the second in chunks), and a fault's text carries
+**Since 2026-12-09 this is wifi-sdr's own way** (upstream #42 to #44, in place of the three rules above): a bank
+the host collected too late is dropped, the on-chip program skips one it would start too late, and the bank after
+says how many are missing (`BankMeta::gap`). The radio hands those on as zeros, up to 250 in a row, so the decoders
+stay in step as before; a bank a little late is now zeros too, where it came with its samples. The status lines
+say `dropped banks N`. Not run on hardware.
+
+Before that, the status lines counted them (`late banks N, missing packets N`, the second in chunks), and a fault's text carries
 the timing of the 12 banks before it. Analog is now watched at 20 MS/s from the start (the same picture, and a
 bank has 390 µs instead of 185; on this phone it always ended there after three restarts anyway). What still restarts:
 the jam (no packet at all), more than 250 banks too late in a row. **Not run on hardware yet in this form.** Not

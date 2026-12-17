@@ -12,6 +12,7 @@ PictureFilters::PictureFilters(double fs, bool colour) : _fs(fs), _colour(colour
   _lp_luma.design(3.0e6, fs, 0.54);
   _lp_luma2.design(3.0e6, fs, 1.31);
   _lp_sync.design(1.0e6, fs);
+  _sync_four.design(_lp_sync);
 }
 
 void PictureFilters::set_std(const VideoStd &s) {
@@ -132,7 +133,7 @@ template <bool kCol> void notch_run(NotchState &st, const NotchIn &r) {
 void PictureFilters::run(SampleRings &R, const float *d, size_t cnt, float *sync, bool raw) {
   if (raw) {
     Biquad ls = _lp_sync;
-    for (size_t k = 0; k < cnt; k++) sync[k] = ls.run(d[k]);
+    _sync_four.run(ls, d, cnt, sync, R.w);  // (the fours counted by the sample index)
     _lp_sync = ls;
     R.put_raw(d, cnt);
     return;

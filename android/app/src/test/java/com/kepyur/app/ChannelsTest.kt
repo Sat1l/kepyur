@@ -17,8 +17,8 @@ class ChannelsTest {
     }
 
     @Test fun hdzero_channels() {
-        for (n in listOf("R1", "R8", "F2", "F4")) assertTrue(n, hdzeroUses(n))
-        for (n in listOf("F1", "E1", "A8")) assertFalse(n, hdzeroUses(n))
+        for (n in listOf("R1", "R8", "F2", "F4", "L1", "L3", "L8", "E1", "F1")) assertTrue(n, hdzeroUses(n))
+        for (n in listOf("A1", "A8", "B2", "E2", "F3", "L9", "R0")) assertFalse(n, hdzeroUses(n))
     }
 
     private fun t(i: Int, kind: Int = 0) = Tuned(list[i].mhz * 1e6, kind)

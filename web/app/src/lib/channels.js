@@ -11,8 +11,8 @@ export function nearestChannel(list, mhz) {
 
 export const channelLabel = (name, mhz) => (name.trim() ? `${name} · ` : '') + `${Math.round(mhz)} MHz`;
 
-// The channels HDZero transmits on.
-export const hdzeroUses = (name) => /^R[1-8]$/.test(name) || name === 'F2' || name === 'F4';
+// The channels an HDZero VTX can be set to: Raceband, the Lowband, E1, F1, F2, F4 (the radio's kHdzChannels).
+export const hdzeroUses = (name) => /^[LR][1-8]$/.test(name) || ['E1', 'F1', 'F2', 'F4'].includes(name);
 
 export const pushRecent = (list, t) =>
   [t, ...list.filter((x) => !(x.kind === t.kind && Math.abs(x.hz - t.hz) <= 1e6))].slice(0, 3);

@@ -109,6 +109,11 @@ struct NoisyLatch {
     noisy = false;
     under_on = under_off = 0;
   }
+  // Noisy, as if it had been all along (and clean again only once it has been over `off` for long enough).
+  void set_noisy() {
+    noisy = true;
+    under_on = under_off = 1;
+  }
 };
 
 }  // namespace kp

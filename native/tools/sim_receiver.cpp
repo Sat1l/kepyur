@@ -47,10 +47,11 @@ int g_jam_opens = std::getenv("KP_SIM_JAM_OPENS") ? std::atoi(std::getenv("KP_SI
 Receiver::Receiver(Logger_t log) : _log(std::move(log)) {}
 Receiver::~Receiver() { close(); }
 
-void Receiver::set_state(RxState s, const std::string &err) {
+void Receiver::set_state(RxState s, const std::string &err, RxGaveUp gave_up) {
   std::lock_guard<std::mutex> l(_m);
   _st.state = s;
   _st.error = err;
+  _st.gave_up = gave_up;
 }
 
 void Receiver::open(uint16_t pid, const RxSettings &initial, int, const std::string &, int) {

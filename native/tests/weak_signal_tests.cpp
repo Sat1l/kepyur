@@ -1,7 +1,10 @@
-// kp_weak_signal_tests: the decoder on a weak signal made here (ctest: "weak_signal"): the hold and its fold, a fade,
+// kp_weak_signal_tests: the decoder on a weak signal made here (ctest: "weak_signal.*"): the hold and its fold, a fade,
 // a weak signal from the start, nothing for a moment, a dropout, a block missing, colour in noise, the channel
-// filter and the colour behind it, and how noisy a clean signal's sync reads. What it shares with kp_decoder_tests
-// (decoder_tests.cpp) is in decoder_tests.h.
+// filter and the colour behind it, how noisy a clean signal's sync reads, and a signal upside down (from the start,
+// and only at first). What it shares with kp_decoder_tests (decoder_tests.cpp) is in decoder_tests.h.
+//
+//   kp_weak_signal_tests              every case; exits 1 if any fails
+//   kp_weak_signal_tests NAME...      those cases alone (--list: their names), as ctest runs them: an entry a case
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -14,6 +17,7 @@
 #include <vector>
 
 #include "burst_lock.h"
+#include "cases.h"
 #include "channel_filter.h"
 #include "decoder_tests.h"
 #include "filter_colour.h"
@@ -29,7 +33,9 @@
 // The hsync is found by its shape, its edge to a hundredth of a bin, and its levels. In a whole line's fold too,
 // where it lies across the fold's ends, and where something dark in the picture looks like a pulse as well (less
 // deep than the sync is): the hsync is the line's best pulse and the lowest thing in it, and the dark bar, looked at
-// by itself, is not. A fold of nothing has none.
+// by itself, is not. A fold of nothing has none. And a fold that does not wrap shows a pulse only by what lies in it:
+// looked for past its ends, the hsync is found where it is; and where its edge could only be measured over a stretch
+// that begins before the fold's first bin, there is none.
 static void the_fold_finds_the_hsync() {
   const auto level = [](Fold &f, double from, double to, float v) {  // bins [from, to) at v, wrapping
     const int K = static_cast<int>(f.v.size());
@@ -50,6 +56,19 @@ static void the_fold_finds_the_hsync() {
     Fold none;
     none.shape(f.v.size(), kFs, 1, false);
     CHECK(!none.pulse(none.bins(2.5), none.bins(11.5)));
+    // (looked for from the fold's first bin to its last: only where all a pulse is first judged by lies in the fold)
+    const std::optional<FoldPulse> all = f.pulse(0, static_cast<int>(f.v.size()) - 1);
+    CHECK(all && std::fabs(all->edge - edge) < 0.01 && std::fabs(all->depth - (kBlank - kTip)) < 0.01f);
+    // As a dropout's noise leaves it now and then: down near the tip's level from its first bin, with a slight
+    // rise where the earliest pulse looked for has its front porch. That passes for a pulse by its shape. Its edge:
+    // the fold is under half way wherever that begins to look, the area then has the edge 0.3 us into the fold,
+    // and the stretch around there would begin 0.4 us before the first bin. No edge, so no pulse: not one whose
+    // edge is made of what lies before the fold's sums in memory, or a read that the allocator does not allow.
+    Fold low;
+    low.shape(f.v.size(), kFs, 1, false);
+    level(low, 0, 7 * kUs, kTip);
+    level(low, 1.6 * kUs, 2.2 * kUs, kTip + 0.1f);
+    CHECK(!low.pulse(low.bins(2.5), low.bins(11.5)));
   }
   {
     Fold f;  // a whole line, four samples to a bin, the hsync two bins before its end
@@ -87,7 +106,7 @@ static void noisy_by_how_much_of_the_time() {
 // of a second of a noisy sync, out only when the sync has been clean for about a second. A sync that is noisy for
 // 0.2 s and clean for 0.3 s, over and over (a signal at the edge), keeps the filter in all through.
 static void the_channel_filter_stays_through_a_wavering_sync() {
-  ChannelFilter f(kFs);
+  ChannelFilter f(kFs, kFs, 0);
   const double block = 65536 / kFs;
   auto feed = [&](float snr, double seconds) {
     for (double t = 0; t < seconds; t += block) f.steer({false, snr, kTip, kBlank, kBlank - kTip}, block);
@@ -107,6 +126,28 @@ static void the_channel_filter_stays_through_a_wavering_sync() {
   CHECK(f.width() > 0);  // not yet
   feed(60, 1.0);
   CHECK(f.width() == 0);  // out, a second and a half after the sync turned clean for good
+}
+
+// A watch that began weak has no sync depth to size the filter by (the levels read too shallow): kUnknownMhz then, not
+// the widest (channel_filter.h).
+static void a_weak_start_gets_the_narrower_filter() {
+  ChannelFilter f(kFs, kFs, 0);
+  for (int i = 0; i < 100; i++) f.steer({false, 5, kTip, kTip + 0.4f, 0}, 65536 / kFs);
+  CHECK(f.width() == 8);
+}
+
+// A weak signal's levels read deeper than the transmitter's sync is: with a depth from clean lines the filter goes by
+// that, and a block in which that depth reads far too deep does not widen it; without one, by the levels.
+static void a_clean_depth_sizes_the_filter() {
+  for (const float ref : {1.15f, 0.f}) {
+    ChannelFilter f(kFs, kFs, 0);
+    float widest = 0;
+    for (int i = 0; i < 100; i++) {
+      f.steer({false, 5, kTip, kTip + 1.8f, i == 50 ? ref * 1.4f : ref}, 65536 / kFs);
+      widest = std::max(widest, f.width());
+    }
+    CHECK(widest == (ref > 0 ? 7 : 11));
+  }
 }
 
 // A faded signal through a decoder with the switches o, once (whole: the clean signal's pictures). What came out, how
@@ -212,6 +253,14 @@ static void a_dropout_is_coasted_through() {
                  (unsigned long long)bare.acquisitions);
 }
 
+// The pictures of v begun from t0 s on, and before t1, as when they began, without their pixels (in_place).
+static std::vector<Picture> begun(const std::vector<Picture> &v, double t0, double t1 = 1e9) {
+  std::vector<Picture> out;
+  for (const Picture &p : v)
+    if (p.times.t_first >= kT0 + t0 && p.times.t_first < kT0 + t1) out.push_back(Picture{{}, p.times});
+  return out;
+}
+
 // A block of samples missing from such a signal, as when the phone drops one: 30 lines and a part of a line. From
 // there on the signal's lines are not where the grid has them, and its fields begin 30 lines early. The fold of
 // the whole line shows where the hsync has gone, and the grid is put there; the pictures go on coming meanwhile,
@@ -238,15 +287,8 @@ static void a_block_missing_from_a_weak_signal() {
     const Watched w = watched(f, PictureOpts{}, nullptr, DecoderOpts{}, 18);
     const std::vector<Picture> &got = w.pics;
     const DecoderStats &st = w.st;
-    // (when they began, without their pixels)
-    const auto from = [](const std::vector<Picture> &v, double t0, double t1) {
-      std::vector<Picture> out;
-      for (const Picture &p : v)
-        if (p.times.t_first >= kT0 + t0 && p.times.t_first < kT0 + t1) out.push_back(Picture{{}, p.times});
-      return out;
-    };
-    const std::vector<Picture> after = from(got, 0.8, 1.6);
-    const size_t meanwhile = from(got, 0.6, 0.8).size(), due = from(whole, 0.8, 1.6).size(), placed = in_place(whole, after);
+    const std::vector<Picture> after = begun(got, 0.8, 1.6);
+    const size_t meanwhile = begun(got, 0.6, 0.8).size(), due = begun(whole, 0.8, 1.6).size(), placed = in_place(whole, after);
     const bool ok = st.losses == 0 && st.acquisitions == 1 && st.rephases >= 1 && st.rephases <= 2 && meanwhile >= 10 &&
                     after.size() + 1 >= due && placed + 1 >= after.size();
     CHECK(ok);
@@ -345,6 +387,30 @@ static void a_moderately_noisy_signal_has_calm_colour() {
   CHECK(under.share == most.share && under.cells == most.cells);
   CHECK(at({57, 30}).share == 0 && at({57, 30, 30, 30, 30}).share > 0.5f);
   CHECK(at({30}, true).share == 0);
+}
+
+// Line by line wants the bursts themselves clean too, not only the sync (BurstLock: behind the channel filter the
+// sync's snr rises much more than the colour's). A sync clean enough for line by line, and bursts of 0.25 MHz: with
+// a thirtieth of their power as the colour path's noise over them, line by line; as much noise as burst, averaged;
+// 2.5 times the noise, line by line still, having begun so (it goes under 2). PAL keeps line by line: it averages
+// nothing.
+static void the_colour_goes_by_its_bursts_as_well() {
+  const auto averaged = [](float noise, bool pal) {
+    BurstLock b(true);
+    b.set_std(pal);
+    for (int k = 0; k < 20; k++) b.sync_snr(40);
+    bool pal_v = false;
+    for (int64_t li = 0; li < 200; li++) b.line(Burst{std::polar(0.25f, 0.f), noise}, li, 1.5f, pal_v);
+    return b.averaging();
+  };
+  const bool clean = averaged(0.002f, false), snowy = averaged(0.0625f, false), between = averaged(0.025f, false),
+             pal = averaged(0.0625f, true);
+  const bool ok = !clean && snowy && !between && !pal;
+  CHECK(ok);
+  if (shown(ok))
+    std::fprintf(stderr, "  bursts 31 times the noise: %s; as much as the noise: %s; 2.5 times: %s; PAL as much: %s\n",
+                 clean ? "averaged" : "line by line", snowy ? "averaged" : "line by line",
+                 between ? "averaged" : "line by line", pal ? "averaged" : "line by line");
 }
 
 // A noisy signal keeps its colour. One line's burst is mostly noise then, and the decoder used to show no colour
@@ -470,6 +536,77 @@ static void a_noisy_signal_gets_a_channel_filter() {
   }
 }
 
+// A weak signal whose carrier sits 3 MHz under the frequency the stream is tuned to (channel_filter.h: the
+// discriminator's noise pulls its sync tip up to the blanking), with a VTX's levels (the sync tip 4.3 MHz under the
+// carrier, the blanking 2: the test signal's swing is narrower, and its tip 2 under the tuning is no trouble), the
+// carrier 1 and 3 dB over the noise of the whole stream. Without the filter there acquisition never found it, at
+// either. It is acquired within half a second, nine of its pictures in ten begin where they do with the stream
+// tuned to its carrier, to two microseconds (not a sync's length late, 4.7, nor a line off: at 1 dB a picture's start
+// wanders by up to 1.8 through the width the spectrum gives the filter, channel_filter.h), and at least half as many
+// of its lines find their hsync. And where there is only noise, with its power off the middle (as at 40 MS/s, where the
+// stream is tuned 7 MHz off the chip's middle, and the adapter's noise is stronger there): the filter goes no
+// further than 5 MHz after it, and is out for about half of the time at least.
+static void a_weak_signal_under_its_tuning_is_acquired() {
+  Signal s = moving_stripes(1.2);
+  for (float &v : s.d) v = 1.15f * v - 2.f;
+  const double us = 1e-6, off = 3;
+  for (const double cnr : {1.0, 3.0}) {
+    const std::vector<cf> x = on_a_carrier(s, cnr, -off);
+    const Watched at = watch(x, -off), under = watch(x, 0);
+    size_t placed = 0;
+    for (const Picture &g : under.pics) {
+      double best = 1e9;
+      for (const Picture &c : at.pics) best = std::min(best, std::fabs(c.times.t_first - g.times.t_first));
+      if (best < 2 * us) placed++;
+    }
+    const size_t want = at.pics.size() - static_cast<size_t>(0.5 * 60);  // (half a second's pictures late at most)
+    const bool ok = under.st.acquisitions == 1 && under.st.losses == 0 && under.pics.size() >= want &&
+                    placed * 10 >= under.pics.size() * 9 && under.st.lines_locked * 2 >= at.st.lines_locked;
+    CHECK(ok);
+    if (shown(ok))
+      std::fprintf(stderr, "  %.0f dB, the carrier %.0f MHz under the tuning: %zu pictures, %zu of them in place (tuned to "
+                   "it: %zu), lines locked %llu (tuned to it: %llu), %llu acquisitions, %llu losses\n", cnr, off,
+                   under.pics.size(), placed, at.pics.size(), (unsigned long long)under.st.lines_locked,
+                   (unsigned long long)at.st.lines_locked, (unsigned long long)under.st.acquisitions,
+                   (unsigned long long)under.st.losses);
+  }
+  {
+    // noise alone, its power 8 MHz over the middle: white noise and as much again in a band 4 MHz wide around there
+    const size_t n = static_cast<size_t>(3.0 * kFs);
+    std::vector<cf> x(n);
+    Noise noise{0x9e3779b97f4a7c15ull};
+    float br = 0, bi = 0;
+    const double a = 1 - 2 * M_PI * 2e6 / kFs;  // (a one-pole low-pass, 2 MHz to its corner)
+    for (size_t i = 0; i < n; i++) {
+      const auto [r, q] = noise.normal2(1.0);
+      const auto [r2, q2] = noise.normal2(1.0);
+      br = static_cast<float>(a * br + (1 - a) * r2 * 4);
+      bi = static_cast<float>(a * bi + (1 - a) * q2 * 4);
+      const double ph = 2 * M_PI * 8e6 / kFs * static_cast<double>(i);
+      x[i] = cf(static_cast<float>(r), static_cast<float>(q)) +
+             cf(br, bi) * cf(static_cast<float>(std::cos(ph)), static_cast<float>(std::sin(ph)));
+    }
+    FrontEnd fe(kFs, 0, [](const Frame &) {}, DecoderOpts{}, PictureOpts{});
+    std::vector<float> d;
+    size_t blocks = 0, in = 0;
+    float furthest = 0;
+    for (size_t at = 0; at < n; at += 4096) {
+      const size_t m = std::min<size_t>(4096, n - at);
+      fe.demod(x.data() + at, m, d);
+      fe.decode(d, kT0 + static_cast<double>(at + m - 1) / kFs);
+      blocks++;
+      if (fe.stats().filter_mhz > 0) in++;
+      furthest = std::max(furthest, std::fabs(fe.stats().filter_centre));
+    }
+    const bool ok = fe.stats().acquisitions == 0 && furthest <= 5.f && in > 0 && in * 10 <= blocks * 6;
+    CHECK(ok);
+    if (shown(ok))
+      std::fprintf(stderr, "  noise alone, its power off the middle: the filter in for %zu of %zu blocks, at most %.2f "
+                   "MHz off the middle, %llu acquisitions\n", in, blocks, furthest,
+                   (unsigned long long)fe.stats().acquisitions);
+  }
+}
+
 // ---------------------------------------------------------------------------------------- the colour behind it
 
 // What the channel filter takes of a colour (filter_colour.h), measured here on the filter itself: a carrier at one
@@ -509,7 +646,7 @@ static void the_filter_takes_of_a_colour_by_its_brightness() {
   for (const VideoStd *std_ : {&kNtsc, &kPal})
     for (const float depth : {1.3f, 2.0f}) {
       // a noisy sync brings the filter in: six sync depths wide, its middle 1.75 depths above the tip (here 0.5)
-      ChannelFilter f(kFs);
+      ChannelFilter f(kFs, kFs, 0);
       const float tip = 0.5f - 1.75f * depth;
       for (int i = 0; i < 100; i++) f.steer({false, 15, tip, tip + depth, depth}, 65536 / kFs);
       f.retune();
@@ -642,30 +779,67 @@ static void a_signal_upside_down_is_the_same_picture() {
   // ... and the filter's middle by itself: 1.75 sync depths above the tip for an upright signal, at minus that
   // for one upside down
   for (const float sign : {+1.f, -1.f}) {
-    ChannelFilter f(kFs);
+    ChannelFilter f(kFs, kFs, 0);
     for (int i = 0; i < 100; i++) f.steer({false, 15, -1.f, 1.f, 2.f, sign}, 65536 / kFs);
     f.retune();
     CHECK(f.in_use().width == 12 && f.in_use().centre == sign * 2.5f);
   }
 }
 
-int main() {
+// ... and a signal acquired upside down that is the right way up after it. A VTX that was just powering up passed
+// acquisition with its sync at the wrong end (2026-12-06: "sync high end ... score 0.44"); once its picture was
+// there, the grid found the picture's bright parts for pulses, re-phased from one to the next, and the lock was never
+// given up: a grey flicker until the channel was changed. Here the first 0.1 s of a clean signal in colour are
+// upside down (acquired as such, rightly), and the rest upright: the decoder sees that it is plainly the other way up
+// now (UpsideDown, acquire.h), acquires it again within a few tenths of a second, and from half a second on every
+// picture is there, in its place, the last 8 the upright signal's to a rounding.
+static void acquired_upside_down_then_upright() {
+  const double above = 1.5, tuned = above - 1.0;  // as above
+  const Signal s = coloured(1.2, 1.0);
+  Signal f = s;
+  for (size_t i = 0; i < static_cast<size_t>(0.1 * kFs); i++) f.d[i] = -f.d[i];
+  const Watched up = watch(on_a_carrier(s, 99, above), tuned), w = watch(on_a_carrier(f, 99, above), tuned);
+  const DecoderStats &st = w.st;
+  const std::vector<Picture> after = begun(w.pics, 0.5);
+  const size_t due = begun(up.pics, 0.5).size(), placed = in_place(up.pics, after);
+  const bool ok = st.losses == 1 && st.acquisitions == 2 && st.sign > 0 && st.colour && st.lock_recent > 0.9f &&
+                  after.size() == due && placed == due && same_pictures(up.pics, w.pics, 8, 3);
+  CHECK(ok);
+  if (shown(ok))
+    std::fprintf(stderr, "  acquired upside down, then upright: %llu losses, %llu acquisitions, sign %+.0f, lock %.2f; "
+                 "%zu pictures in all (upright %zu), from 0.5 s %zu of %zu, %zu in place, the last 8 the same: %s\n",
+                 (unsigned long long)st.losses, (unsigned long long)st.acquisitions, st.sign, st.lock_recent,
+                 w.pics.size(), up.pics.size(), after.size(), due, placed,
+                 same_pictures(up.pics, w.pics, 8, 3) ? "yes" : "no");
+}
+
+// Every case, in the order they are run in (cases.h; ctest has an entry for each: native/CMakeLists.txt).
+static const TestCase kCases[] = {
+    KP_CASE(the_fold_finds_the_hsync),
+    KP_CASE(noisy_by_how_much_of_the_time),
+    KP_CASE(the_channel_filter_stays_through_a_wavering_sync),
+    KP_CASE(a_weak_start_gets_the_narrower_filter),
+    KP_CASE(a_clean_depth_sizes_the_filter),
+    KP_CASE(the_grid_is_held_through_a_fade),
+    KP_CASE(a_weak_signal_from_the_start),
+    KP_CASE(nothing_for_a_moment_and_for_long),
+    KP_CASE(a_dropout_is_coasted_through),
+    KP_CASE(a_block_missing_from_a_weak_signal),
+    KP_CASE(a_clean_signal_reads_clean),
+    KP_CASE(a_moderately_noisy_signal_has_calm_colour),
+    KP_CASE(the_colour_goes_by_its_bursts_as_well),
+    KP_CASE(a_noisy_signal_keeps_its_colour),
+    KP_CASE(a_noisy_signal_gets_a_channel_filter),
+    KP_CASE(a_weak_signal_under_its_tuning_is_acquired),
+    KP_CASE(the_filter_takes_of_a_colour_by_its_brightness),
+    KP_CASE(the_colour_is_evened_out_behind_the_filter),
+    KP_CASE(a_signal_upside_down_is_the_same_picture),
+    KP_CASE(acquired_upside_down_then_upright),
+};
+
+int main(int argc, char **argv) {
   if (std::getenv("KP_TEST_DEBUG")) set_log_debug(true);
-  the_fold_finds_the_hsync();
-  noisy_by_how_much_of_the_time();
-  the_channel_filter_stays_through_a_wavering_sync();
-  the_grid_is_held_through_a_fade();
-  a_weak_signal_from_the_start();
-  nothing_for_a_moment_and_for_long();
-  a_dropout_is_coasted_through();
-  a_block_missing_from_a_weak_signal();
-  a_clean_signal_reads_clean();
-  a_moderately_noisy_signal_has_calm_colour();
-  a_noisy_signal_keeps_its_colour();
-  a_noisy_signal_gets_a_channel_filter();
-  the_filter_takes_of_a_colour_by_its_brightness();
-  the_colour_is_evened_out_behind_the_filter();
-  a_signal_upside_down_is_the_same_picture();
+  run_cases(kCases, argc, argv);
   std::printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;
 }

@@ -5,17 +5,32 @@
 
 namespace hdz {
 
-struct Lw { int8_t L, w; };  // bits of the brightness / mean number and of each level-1 value; {-1, -1} = not in the table
-struct Ab { int8_t a, b; };  // field C: widths of group C's first two and last two magnitudes; {-1, -1} = unread
+struct Lw { int8_t L, w; };  // bits of the brightness / mean number and of each level-1 value
+struct Ab { int8_t a, b; };  // field C: widths of group C's first two and last two magnitudes
 struct VU { uint8_t v, u; }; // zigzag index -> (row, column) frequency
 
+// Every code is in them. The spike left eight unread, 2.4 % of a real VTX's luma blocks: those of LUMA_TAB were
+// drawn flat grey, those of CFIELD lost their coefficients from 8 on. Found against a goggles' DVR (2026-12-10,
+// docs/development.md "HDZero block format"): the next group's sign bits are the DVR's at one length of the field only.
+// LUMA_TAB 51 to 54 are {0, 4}, {1, 4}, {1, 5}, {1, 6}, after 49 and 50's {0, 2}, {0, 3}; CFIELD 4, 8, 10 and 12
+// are {0, 3}, {0, 4}, {1, 4}, {2, 4}, each the pair after it turned round.
 extern const std::array<Lw, 64> LUMA_TAB;
 extern const std::array<Ab, 16> CFIELD;
-extern const std::array<int32_t, 32> STEPS;
-extern const std::array<VU, 64> ZIGZAG;
+// (here, not in tables.cpp: a constant the compiler sees, so that the inverse DCT's sums are written out over it,
+// blocks.cpp idct. spike/gen_tables.py writes it into tables.cpp: from a tables.cpp made anew it is to be taken out.)
+inline constexpr std::array<VU, 64> ZIGZAG = {{
+    {0, 0}, {0, 1}, {1, 0}, {2, 0}, {1, 1}, {0, 2}, {0, 3}, {1, 2},
+    {2, 1}, {3, 0}, {4, 0}, {3, 1}, {2, 2}, {1, 3}, {0, 4}, {0, 5},
+    {1, 4}, {2, 3}, {3, 2}, {4, 1}, {5, 0}, {6, 0}, {5, 1}, {4, 2},
+    {3, 3}, {2, 4}, {1, 5}, {0, 6}, {0, 7}, {1, 6}, {2, 5}, {3, 4},
+    {4, 3}, {5, 2}, {6, 1}, {7, 0}, {7, 1}, {6, 2}, {5, 3}, {4, 4},
+    {3, 5}, {2, 6}, {1, 7}, {2, 7}, {3, 6}, {4, 5}, {5, 4}, {6, 3},
+    {7, 2}, {7, 3}, {6, 4}, {5, 5}, {4, 6}, {3, 7}, {4, 7}, {5, 6},
+    {6, 5}, {7, 4}, {7, 5}, {6, 6}, {5, 7}, {6, 7}, {7, 6}, {7, 7},
+}};
 
 // OFDM (spike/ofdm.py): FFT bin j of a symbol after fftshift carries carrier K = j - 513 (j = K + 513).
-constexpr int N = 1024, CP = 32, T = N + CP, FRAME = 426;
+constexpr int N = 1024, CP = 32, T = N + CP;  // (a frame's length is its mode's: mode.h)
 extern const std::array<int16_t, 24> PILOTS;        // continual pilots, carrier numbers
 extern const std::array<int8_t, 24> PILOT_SIGNS;    // their measured signs
 extern const uint8_t XOR_PATTERN[4][N];             // 16QAM point 0..15 per pilot phase and bin (ofdm.K order)
@@ -26,6 +41,6 @@ extern const uint8_t DATA_CELL[4][N];               // 1 = picture cell (ofdm.DA
 extern const uint8_t DL_IDLE[8][16];
 extern const uint8_t DL_PERM[120];
 
-constexpr int32_t DC_STEP = 128, STEP1 = 1024, CDC_STEP = 32, CSTEP1 = 160, CSTEP2 = 320;
+constexpr int32_t DC_STEP = 128, CDC_STEP = 32;  // the means' steps (the other values': blocks.cpp)
 
 }  // namespace hdz

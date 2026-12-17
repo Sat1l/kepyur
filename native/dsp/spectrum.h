@@ -8,6 +8,29 @@
 
 namespace kp {
 
+// A forward radix-2 FFT of one size (a power of two), its bit-reversed order and its twiddles worked out once
+// (fpvDROID's; here for CarrierSpan).
+class Fft {
+public:
+  explicit Fft(int n);
+  int size() const { return _n; }
+  void run(cf *x) const;  // in place
+  // out = the FFT of in[i] * win[i] (n of each), the window put on as the samples are put in bit-reversed order
+  void run(const cf *in, const float *win, cf *out) const;
+
+private:
+  void butterflies(cf *x) const;
+  int _n;
+  std::vector<int> _rev;
+  std::vector<cf> _tw;  // stage by stage: a stage of span 2h has its h twiddles exp(-2 pi i k / 2h) from _tw[h - 1]
+};
+
+// The Hann window of n points (periodic: 0.5 - 0.5 cos(2 pi i / n)).
+std::vector<float> hann(int n);
+
+// The chip's DC filter digs a notch this wide either side of a retune's centre: left out of what is measured there.
+constexpr double kDcNotchHz = 0.75e6;
+
 // Averaged power spectrum, fftshifted (bin 0 = -fs/2), in dB. Hann window, 50 % overlap.
 class Psd {
 public:

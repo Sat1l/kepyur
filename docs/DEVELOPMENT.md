@@ -132,7 +132,7 @@ build/desktop/kp_replay rec/r4.cs16 --cnr 8      # with noise added (CNR in an 1
 build/desktop/kp_replay rec/r4.cs16 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x484 -i -
 KP_SIM_FILE=rec/r4.cs16 build/desktop/kp_sim --scan   # scan -> watch without hardware
 build/desktop/kp_live --scan analog --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x484 -framerate 60 -fflags nobuffer -i -
-build/desktop/kp_live --watch 5658 --kind hdz --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -fflags nobuffer -i -
+build/desktop/kp_live --watch 5658 --kind hdz --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 960x720 -framerate 60 -fflags nobuffer -i -   # (720p60; 720x536 and 1440x1080 in the other modes)
 ```
 
 Measured on bench recordings (R4 NTSC VTX on the bench): 96.5 % of lines locked, no lock losses
@@ -153,8 +153,9 @@ themselves:
 - `--no-coast`: through a dropout the lines and fields run on for as long as the lock had lasted, 5 s at most,
   instead of the lock being given up after half a second. The screen shows snow for that long.
 - `--no-filter`: a low-pass 7 to 13 MHz wide ahead of the discriminator while the sync is noisy
-  (`channel_filter.h`; the status line has `sync snr` and `filter N MHz`), and what it takes of the colour
-  given back (`filter_colour.h`).
+  (`channel_filter.h`; the status line has `sync snr` and `filter N MHz at` its middle `(levels N spectrum N`: the
+  width each rule asks for), and the log a line each time it comes in or changes width), and what it takes of the
+  colour given back (`filter_colour.h`).
 - `--no-levels`: the sync levels follow a transmitter whose signal jumps or slides with the picture's
   brightness (`sync_levels.h`).
 
@@ -162,6 +163,28 @@ The picture is 720 x 484 (NTSC) / 720 x 576, BT.601's line with a sliver either 
 filter (`Radio::set_comb`, Settings' Colour filter) is the whole-line separator (`line_separator.h`), NTSC and
 PAL. `PictureOpts::smooth_lines` came with it and has no setting. A held signal counts as locked for the app
 (`watch.locked`, and `video.holding` beside it).
+
+**The chip's blind spot, and Settings' Analog at 40 MS/s.** The chip takes out what lies at its own centre (its
+DC, `dc_restore.h`), and it tunes on a 5 MHz grid: with the centre nearest the channel that hole is in the video's
+swing, on one brightness. On a strong signal the repair puts it back; on a weak one the repair is off, and that
+brightness is sparkles (recorded 2026-12-16, an R4 VTX about 2 dB over the noise, `rec/spot-5770` against
+`rec/spot-5765`, the same spot with the chip one grid step lower and the same 7 MHz filter: 93.4 → 96.4 % of lines,
+26 → 1 fields coasted, the noise on the worst brightness 3 dB down). At 40 MS/s a watch tunes the chip beside the
+channel (`rules.h analog_centre`: 4.5 to 7.5 MHz, fpvDROID's off-centre tuning; `kp_live --rate 40`), which clears
+any transmitter's swing. At 20 MS/s it does not: the stream ends 10 MHz from its centre, and no step serves every
+transmitter (the one that clears a shallow sync puts the DC on a deep one's tip).
+
+**How wide the filter is.** By the sync depth the decoder has from clean lines, smoothed over 0.3 s, and by that
+alone once there is one (2026-12-17). Before, the wider of two: six times the deepest sync seen in the last minute,
+and far enough to reach the sync tip where the spectrum shows it. Flights with an R4 VTX whose sync is 1.12 MHz deep
+(7 MHz) had the filter at 9 to 11 MHz in a quarter of the weak moments: where a fade ends the clean depth reads 1.4
+to 1.6 MHz for a few ms, and the deepest seen kept that. And on `rec/edge-near` with noise added the spectrum had
+the tip 1.5 MHz too far out: 10 MHz, against 7 the picture over its noise -2.0 → -0.4 dB at `--cnr 9` and -6.8 →
+-4.7 dB at 6 (lines 79.9 → 89.8 % and 39.4 → 50.0 %). The two old rules still size the filter of a watch that has
+had no clean lines yet. Flown since, before the smoothing: 7 MHz every time it came in, and four times 9 MHz for 3 to
+9 ms; with the smoothing not yet. Below about 60 % the lines figure of one replay
+jumps by several points with a start 10 ms later; judge a weak-signal change by the picture over its noise on a still
+scene, or over several `--start`s.
 
 Old decoder → this one, frames shown / lock losses / lines that found their hsync, noise added with `--cnr`:
 
@@ -193,8 +216,121 @@ and decode 92 → 170 → 130 ms; a phone's mid core (vivo V2413 cpu4, the NDK's
 `bench.cs16`) demod 141 → 194 → 143 and decode 264 → 318 → 263-270. The channel filter, while in, adds 43 ms
 (PC) and 82 ms (that core) to the demod at 40 MS/s. The Quest has not been measured.
 
-Left in fpvDROID: the adapter's DC filter undone (Blind spot repair), tuning beside the channel, the gain picked
-by the app with the chip's frame detector off, its spectrum tab.
+Taken from fpvDROID on 2026-12-09 (branch `fpvdroid-backports`), none of it run on hardware here:
+
+- **A signal acquired upside down is acquired again** (a0efd2d): the grey flicker after a VTX power cycle.
+  `acquire.h` `UpsideDown`; test `acquired_upside_down_then_upright`.
+- **Combine on a weak signal** (f565441): where neither antenna's estimate reads a carrier, the antenna whose weak
+  reading is higher, not A alone. `dsp/m2m4.h`; `kp_combine_test`.
+- **Auto gain is the app's** (dcb5b75): a fixed 15 dB with the chip's frame detector off, 0 dB while the stream is
+  clipped. `radio/rules.h` `AnalogGain`; `kp_radio_unit`. With a fixed gain wifi-sdr gives a 20 MS/s stream the
+  chip's 20 MHz receive filter (wifi-sdr #39): until then every 20 MS/s watch had the 40 MHz one and 10 to 20 MHz
+  from the centre folded in (fpvDROID measured 2 dB on a weak signal). `set_gain(< 0)` has the chip's control, and
+  the folding, back.
+- **The adapter's DC filter undone** (Blind spot repair, 3f57a59 as of fpvDROID 565a8b6): `dsp/dc_restore.*` and
+  `radio/blind_spot_repair.*` as they are, ahead of the combiner; on by default, off with `--ez undc false`
+  (phone), `kp_live --no-undc`; `kp_replay --undc` does it on a recording. ctest `dc`.
+  On our own recordings (PC, 2026-12-09): `rec/ab-still` (40 MS/s, both antennas, strong) reads 12.6 dB on each
+  antenna's constant-envelope estimate as recorded and 25 dB with `--undc`, the same 176 frames and 96.6 % of
+  lines either way; it costs about 77 ms a second of IQ there (two antennas at 40 MS/s; a 20 MS/s watch of one
+  antenna has a quarter of the samples). `rec/rec-164411` (20 MS/s) comes out the same with and without. Both
+  were recorded with the chip's gain control on, which the repair stands aside for while it steps.
+
+**HDZero, 2026-12-10: fpvDROID's decoder whole** (`native/dsp/hdz` is theirs at `565a8b6`; what changed and the
+checks: `native/dsp/hdz/README.md`, its first section). How kepyur's own code stands around it:
+
+- **The watch** (`radio/watch_hdz.cpp`) keeps kepyur's threads, strips and queues. It builds the resampler and the
+  front end for a band (`hdz::Band`, `Radio::_band`): the wide one at the start of every watch, the narrow
+  (540p60) once `hdz::BandProbe` has seen it in two stretches of samples in a row while the front end has no
+  lock (`detect_hdz`). Both bands come from the 40 MS/s stream: a change of band builds a new front end and does
+  not retune. The mode inside the band is the front end's business; each frame arrives with its `hdz::Mode`.
+- **The picture** is the mode's size (`Frame::width`, `height`: 960 x 720, 720 x 536, 1440 x 1080) and changes
+  with the mode during a watch. A strip's cells are its own rows' (from its first row's first), decoded to their
+  place in the picture.
+- **Status JSON**: `hdz_format` (the mode's name, or the one the VTX's status packet names that the decoder does
+  not take), `hdz_decoded` (false then: no frames come, `Status::held`), `hdz_band` (27 or 17), `aspect`
+  (`"4:3"`, `"16:9"`, `null` while not known: `hdz::picture_aspect`). `hdz_auto` is always true.
+- **The apps** (`Status.kt` / `status.js` `pictureAspect`): HDZero at the status's shape, kept while it is null;
+  analog 4:3. Quest: `quest::quads(size, distance, wide)`.
+- **The scan** tries `kHdzChannels` (20: Raceband, the Lowband, E1, F1, F2, F4), each in the wide band and, with
+  no lock, in the narrow. The front end also locks, badly, on the edge of a VTX 20 MHz away (F1 and F2: in
+  `kp_sim` a VTX on F1 read -21 dB there and -7 dB on F2), so `merge_pilots` drops an HDZero sighting within
+  25 MHz of a better one of the same minute. Not covered: in `kp_sim`, which has no anti-alias filter, a VTX on
+  E1 was also listed on R3 (27 MHz) and one on R3 on F2 (28 MHz); whether an adapter shows that is not known.
+- **A format cannot be forced** any more (`Radio::set_hdz_format`, `kp_live --format`, the web's `hdzformat`).
+- **Checks added**: `ctest -R '^hdz$'` (fpvDROID's on their synthetic transmitter, 387), `hdz_lastrow`,
+  `sim_modes` (the radio on made-up VTXs: one that goes between 720p60 and 1080p30, one that says 1080p24, a
+  540p60 one found by the scan; `kp_hdz_tests --write` makes their three 480 MB recordings in the build
+  directory), the band check under noise in `hdz_unit`. `sim` and `sim_modes` run alone (`RUN_SERIAL`): they are
+  real time and count pictures in a fixed stretch of seconds, and beside seven other tests `sim_modes` came
+  under its count (57 pictures where it asks 60, nothing dropped by the radio).
+- **Kept out of their files, to carry on the next sync** (marked `// kepyur:`): `tools/hdz_replay.cpp` has
+  `--bits` back and no `--osd-font`; `tests/hdz_tests.cpp` has no scan and OSD-drawing tests and has `--write`.
+
+Not measured: anything on a phone or a Quest (the decoder's speed on the PC is as before), the scan's time with 20
+channels on an adapter (8 took a third of a second), any mode but 720p60 on a VTX.
+
+Left in fpvDROID: tuning beside the channel, its spectrum tab, its radio's HDZero scan (which channels are worth
+trying from the band picture) and the OSD drawn into the picture.
+
+**Taken from fpvDROID on 2026-12-15** (565a8b6..ea1b779, branch `fpvdroid-sync`): each of their commits cherry-picked
+with its author and message (`git log --author=Jordan`; what kepyur changed in one is its `kepyur:` paragraph, its
+source the last line). Nothing of it run on a phone, a Quest or an adapter; `ctest -L kp` (76), the web, phone and
+Quest builds.
+
+- **`native/dsp/hdz` is theirs at ea1b779** but `README.md` (kepyur's): 23 HDZero commits, new `channel.cpp`,
+  `prefix.cpp`, `doubt.cpp`, `mrc.h`. The resampler always takes the adapter's offset out (`remove_dc()` is gone):
+  on `ab-r2-bench-g30` antenna A alone now decodes R2 (374 frames, under 60 before; `check_sim.py`). Blocks
+  received badly keep the picture before (`blocks.h` `Hide`): always on in `watch_hdz.cpp`, no setting (fpvDROID's
+  default; 3 to 7 % of the decode). The resampler runs in 16-bit floats on arm64 with FP16 (`resample.h`); their
+  speed figures are from two phones, not the Quest. Their tests: `hdz_rules`, `hdz_hide`, and `hdz` and
+  `weak_signal` as a ctest entry a case (`cmake/case_tests.cmake`, labelled `kp`).
+- **The HDZero front end is let off the fastest core while the phone caps its clock** (`cores.h` `PinRule`).
+- **Analog**: the fold's read before its sums fixed; colour line by line only on clean bursts; the sync low-pass
+  four samples a step with the comb filter (`biquad.h` `FourAhead`); the channel filter wide enough for the sync tip
+  and placed where the signal lies (`dsp/carrier_span.*`; a weak VTX 2-3 MHz off the tuning now acquires).
+- **Analog Auto gain** is theirs (`radio/analog_gain.*`, `docs/analog-gain.md`): 30 dB for a weak signal, 15 or 0
+  for a strong one (a second at the receiver's ceiling), up at once when it collapses; only banks the chip stamped
+  at the pick are read. Their gain owner (`GainControl`, `StampedGain`) is not taken: `watch_analog.cpp`
+  `watch_gain_analog` does that part. Their levels are from a Pixel 8 Pro: not checked on the T4U or T3U Plus.
+- **HDZero Auto gain**: a stretch is read only when every bank of it was taken at the gain in use (no skip after a
+  change), and it stops at 36 dB (`rules.h` `GainControl::kTop`).
+- **Low latency on the phone**: no compositor auto refresh where the swaps are seen to reach it (`front_buffer.h`;
+  a Pixel 10 Pro XL's picture froze until a tap); after 8 that do not, it is started again with auto refresh.
+
+Not taken: their analog speed work (4765a41: it meets kepyur's own vectorised demod), the analog DVR (ea1b779), the
+USB stream's framing rewrite and the patched wifi-sdr it needs (1b94654, a387d56), the watch-side HDZero speed-ups
+of c8acbf9 (their radio), the spectrum tab (ac45db5).
+
+## Picture grade
+
+The edges turn amber when the watch's status says `"picture":"poor"` (`radio/picture_grade.h`): a half second's
+mean of the picture's own measure past a line, ok again past a second one. Lines in `radio/radio.h`, set on
+recordings (2026-12-17) by where a frame turns hard to fly on; not yet checked in the air.
+
+- **Analog, `sync_snr`** (the sync's depth over its noise): poor under 7, ok over 9. `kp_replay` prints it.
+
+  | recording | sync snr (per second) | picture |
+  |---|---|---|
+  | `rec-164411`, `edge-near`, `ab-still` | 110-270 | clean |
+  | `ab-move` | 20-72 | clean |
+  | `ab-still --cnr 3` | 15-17 (4.5 the first second) | sparkles, flyable |
+  | `edge-snowy`, `spot-5765`, `spot-5770` | 10-14 | snowy, flyable |
+  | `edge-gone` (held) | 2.8-5.9 | the room barely there |
+  | `snow20`, `snow40` (held) | 1.6-3.5 | snow |
+
+  (`bench1m-*`, `edge1-4-*`, `far-*`: no analog carrier found, read 0, left out.)
+- **HDZero, damaged share** (the 8 x 8 halves past the hide's limit, frames lost counted whole): poor over 0.45,
+  ok under 0.30. `hdz_replay` prints it each second.
+
+  | recording | damaged | picture |
+  |---|---|---|
+  | `r1-g12` | 0 | clean |
+  | `r1-g12 --snr 12` / `10` | 0.06 / 0.19 | a few sparkles: the hide covers them |
+  | `phone-124122` (the fade) | 0.04-0.19, 1-5 frames lost a second | clean to the eye |
+  | `osd-kepyur-g33-4s` | 0.03-0.18 | clean to the eye |
+  | `r1-g12 --snr 8` | 0.44 | busy blocks, the room still readable |
+  | `r1-g12 --snr 7` / `6` / `5` | 0.59 / 0.73 / 0.85 | hard to fly on |
 
 ## Speed
 
@@ -287,6 +423,15 @@ The RTL8812BU sends both of its antennas in every sample. Settings → Video →
 in the app; one antenna in `kp_live` and the web version; `kp_live --antennas 2`) adds them in phase before the
 FM demodulator, each weighted by how clean it is (`native/dsp/combine.h`): the picture holds through fades that
 take out one antenna. The scan still listens on antenna A.
+
+How clean an antenna is, and the phase between the two, are measured in the 10 MHz around the carrier, not over the
+whole stream (2026-12-16; `combine.h`). Over the whole stream a weak carrier is under the estimate's floor, more so
+at 40 MS/s, and whatever else is in the stream counts as carrier: with the chip tuned beside the channel a tone
+16.4 MHz over its centre did, and two antennas were worse than one. Recorded R4 VTX at the edge, both antennas under
+the noise, lines that find their hsync with an 8 MHz channel filter (the weak start's), before → after: `rec/edge-gone` (20 MS/s)
+41.0 → 54.2 %; `rec/snow20` 18.3 → 19.7 % and the picture over its noise -4.2 → -3.8 dB; `rec/snow40` (the same
+spot at 40 MS/s, the chip beside the channel) 6.0 → 16.2 % and -6.9 → -2.3 dB. Strong takes decode as before. It
+costs the combiner a third more (PC: 30 → 41 ms a second of signal at 20 MS/s, 60 → 85 at 40).
 
 Diversity **Best** (`kp_live --antennas best`, `kp_replay --select`; debug: `--es diversity best|combine`, and
 `--ei antennas 1` for antenna A alone, which the settings no longer offer) receives on one antenna at a time,

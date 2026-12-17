@@ -7,6 +7,8 @@
 //       themselves (DecoderOpts)
 //   kp_replay REC.cs16 --b REC-b.cs16 [--only-b] [--select] [--skew N]
 //       the second antenna's recording beside it (kepyur's own two-antenna recordings): both are combined
+//       (dsp/combine.h) and decoded. --undc (with or without --b): the adapter's DC filter undone first
+//       (dsp/dc_restore.h), as the radio does on a watch.
 //       (dsp/combine.h) and decoded. --only-b: antenna B alone, to compare. --select: the cleaner antenna alone
 //       instead of the two combined (Diversity: Best). --skew: samples B leads A, instead of the built-in value;
 //       what the recording itself shows is printed first.
@@ -22,6 +24,7 @@
 #include <vector>
 
 #include "combine.h"
+#include "dc_restore.h"
 #include "log.h"
 #include "spectrum.h"
 #include "video.h"
@@ -38,7 +41,7 @@ static double json_number(const std::string &txt, const char *key) {
 int main(int argc, char **argv) {
   std::string file, file_b;
   double offset = NAN, start = 0, seconds = 0, cnr = 0, fs = 40e6, mix = 0;
-  bool frames = false, woven = false, as20 = false, comb = false, only_b = false, select = false;
+  bool frames = false, woven = false, as20 = false, comb = false, only_b = false, select = false, undc = false;
   int skew = -1;
   DecoderOpts o;
   for (int i = 1; i < argc; i++) {
@@ -62,6 +65,7 @@ int main(int argc, char **argv) {
     else if (k == "--b") file_b = v();
     else if (k == "--only-b") only_b = true;
     else if (k == "--select") select = true;
+    else if (k == "--undc") undc = true;  // the adapter's DC filter undone ahead of the combiner, as the radio does
     else if (k == "--skew") skew = std::atoi(v());
     else if (k == "-v") set_log_debug(true);
     else if (k[0] != '-') file = k;
@@ -230,7 +234,8 @@ int main(int argc, char **argv) {
     seek(static_cast<long>(start * fs) * 4);
     std::fprintf(stderr, "adding noise: sd %.1f per component (input power %.1f)\n", noise_sd, p);
   }
-  Combiner combiner(skew >= 0 ? skew : Combiner::skew_for(fs_dec), select);
+  Combiner combiner(skew >= 0 ? skew : Combiner::skew_for(fs_dec), select, fs_dec, offset);
+  DcRestore dc(fs), dc_b(fs);
   const bool both = fb && !only_b;
   std::vector<float> dbuf;
   double t_demod = 0, t_decode = 0, t_combine = 0;
@@ -244,6 +249,10 @@ int main(int argc, char **argv) {
       for (size_t i = 0; i < n; i++) x[i] += cf(noise_sd * nd(rng), noise_sd * nd(rng));
     if (noise_sd > 0 && fb)  // (its own noise: what two antennas are for)
       for (size_t i = 0; i < n; i++) xb[i] += cf(noise_sd * nd(rng), noise_sd * nd(rng));
+    if (undc) {
+      dc.run(x.data(), n);
+      if (fb) dc_b.run(xb.data(), n);
+    }
     if (only_b) std::copy(xb.begin(), xb.begin() + n, x.begin());
     size_t nn = n;
     if (as20) {

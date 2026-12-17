@@ -143,6 +143,8 @@ class SettingsScreen(ctx: Context, private val prefs: Prefs, version: String, pr
         }
         rowLine(row("Diversity", cpu(), "Combine adds both antennas (A and B) together: the steadiest picture through fades, more CPU. Best receives on the better one alone: less CPU.", null)
             .apply { addView(seg, LayoutParams(d(200f), -2).apply { marginStart = d(16f) }) })
+        rowLine(row("Analog at 40 MS/s", cpu(), "Analog only. The adapter receives twice as wide and tunes beside the channel, which keeps its blind spot out of the picture: cleaner at the edge of range. Needs a steady USB 3 link and more CPU; goes back to 20 MS/s by itself if the link cannot keep up.",
+            toggle("Analog at 40 MS/s", prefs.rate40, "rate40") { prefs.rate40 = it }))
         addView(label(context, "If the readout shows dropped frames, turn these off first.", 13f, 400, K.TEXT3).apply { maxLines = 2 },
             LayoutParams(-2, -2).apply { topMargin = d(12f) })
     }

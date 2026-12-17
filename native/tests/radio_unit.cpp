@@ -2,15 +2,17 @@
 // exit code.
 #undef NDEBUG
 #include <cassert>
+#include <algorithm>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 
+#include "analog_gain.h"
 #include "cores.h"
+#include "picture_grade.h"
 #include "rules.h"
 
-#ifdef __linux__
 #include <sched.h>
-#endif
 
 using namespace kp;
 
@@ -63,6 +65,26 @@ static void test_scan_merge_rule() {
   assert(an.size() == 1 && an[0].snr_db == 28 && an[0].hz == 5801e6);
   merge_pilots(an, {A(5820e6, 28, 3000)});  // another pilot
   assert(an.size() == 2);
+}
+
+// One HDZero carrier is one pilot: the front end also locks, badly, 20 MHz beside a VTX (its signal is 27 MHz wide, so
+// its edge is in the neighbour's passband: F1 and F2), and the scan visits both.
+static void test_scan_hdz_edge_is_not_a_pilot() {
+  std::vector<Pilot> list;
+  merge_pilots(list, {H("F1", 5740e6, -21, kNow)});
+  merge_pilots(list, {H("F2", 5760e6, -7, kNow + 40)});  // the next step of the same scan
+  assert(list.size() == 1 && list[0].name == "F1" && list[0].evm_db == -21);
+  list.clear();
+  merge_pilots(list, {H("F1", 5740e6, -7, kNow)});       // the VTX on F2: the edge is seen first
+  merge_pilots(list, {H("F2", 5760e6, -21, kNow + 40)});
+  assert(list.size() == 1 && list[0].name == "F2");
+  list.clear();
+  merge_pilots(list, {H("R1", 5658e6, -20, kNow), H("R2", 5695e6, -8, kNow)});  // 37 MHz apart: two pilots
+  assert(list.size() == 2);
+  list.clear();
+  merge_pilots(list, {H("F2", 5760e6, -8, kNow)});       // a pilot who was on F2 ten minutes ago stays listed (as old)
+  merge_pilots(list, {H("F1", 5740e6, -21, kNow + 600000)});
+  assert(list.size() == 2);
 }
 
 static void test_scan_prefers_watched_over_best() {
@@ -162,10 +184,46 @@ static void test_evm_bars() {
   assert(evm_bars(-5) == 1);
 }
 
-static void test_raceband() {
-  assert(kRaceband.size() == 8);
-  assert(std::string(kRaceband[0].first) == "R1" && kRaceband[0].second == 5658e6);
-  assert(std::string(kRaceband[7].first) == "R8" && kRaceband[7].second == 5917e6);
+// The picture's grade: a window's mean past the line is poor, back past the other line is ok again, in between it
+// stays as it was; nothing changes while a window is open; weights count.
+static void test_picture_grade() {
+  PictureGrade lo(4.f, 6.f);  // lower is worse (analog sync_snr)
+  lo.add(10, 1, 0), lo.add(10, 1, 600);
+  assert(!lo.poor());
+  lo.add(3, 1, 700), lo.add(3, 1, 1200);
+  assert(lo.poor());
+  lo.add(5, 1, 1300), lo.add(5, 1, 1800);
+  assert(lo.poor());
+  lo.add(7, 1, 1900), lo.add(7, 1, 2400);
+  assert(!lo.poor());
+  lo.add(3, 1, 2500), lo.add(3, 0, 2600);
+  assert(!lo.poor());
+  lo.reset(), lo.add(1, 1, 3000);
+  assert(!lo.poor());
+  PictureGrade hi(0.15f, 0.10f);  // higher is worse (HDZero damaged share)
+  hi.add(0.f, 9, 0), hi.add(1.f, 1, 500);
+  assert(!hi.poor());
+  hi.add(1.f, 3, 600), hi.add(0.f, 1, 1100);
+  assert(hi.poor());
+  // no readings for a while (the picture was lost): what came before is forgotten, poor with it
+  hi.add(1.f, 1, 1200);                       // a window opened before the gap ...
+  hi.add(0.f, 1, 1200 + 3 * PictureGrade::kWindowMs);
+  assert(!hi.poor());                         // ... is not closed with the readings after it
+  hi.add(0.f, 1, 1200 + 4 * PictureGrade::kWindowMs);
+  assert(!hi.poor());
+}
+
+static void test_hdz_channels() {  // what an HDZero scan visits: Raceband, the Lowband, E1, F1, F2, F4, by frequency
+  assert(kHdzChannels.size() == 20);
+  assert(std::string(kHdzChannels[0].first) == "L1" && kHdzChannels[0].second == 5362e6);
+  assert(std::string(kHdzChannels[19].first) == "R8" && kHdzChannels[19].second == 5917e6);
+  for (size_t i = 1; i < kHdzChannels.size(); i++) assert(kHdzChannels[i - 1].second < kHdzChannels[i].second);
+  const auto has = [](const char *name, double hz) {
+    for (const auto &c : kHdzChannels)
+      if (std::string(c.first) == name) return c.second == hz;
+    return false;
+  };
+  assert(has("R1", 5658e6) && has("L8", 5621e6) && has("E1", 5705e6) && has("F1", 5740e6) && has("F2", 5760e6) && has("F4", 5800e6));
 }
 
 // Android resets a thread's affinity when it moves the app between cpusets: keep_on_core puts it back.
@@ -193,34 +251,168 @@ static void test_keep_on_core() {
 #endif
 }
 
+// HDZero's front-end thread's pin (PinRule), a look every 0.1 s: on the fastest core while that core may run at its
+// full clock, off it at the first look that finds the clock held back, back on once the clock has been whole for
+// kBackLooks looks in a row; the debug switch forces it either way, and where no core is faster than the others there
+// is no pin. The clocks are a Pixel 8 Pro's cpu8: 2914 MHz at the top, 2850, 2687 and 1885 as heat takes it down.
+static void test_front_end_pin() {
+  const auto share = [](double mhz) { return mhz / 2914; };
+  const auto looks = [](PinRule r, int n, int mode, bool alone, double allowed) {
+    for (int i = 0; i < n; i++) r = r.after(mode, alone, allowed);
+    return r;
+  };
+  const int kBack = PinRule::kBackLooks;
+  // a watch begun on a cool phone: pinned with its first look, and for as long as the clock is whole
+  PinRule r = PinRule().after(-1, true, share(2914));
+  assert(r.pinned);
+  assert(looks(r, 1000, -1, true, share(2914)).pinned);
+  assert(looks(r, 1000, -1, true, share(2850)).pinned);  // a step down the core's table, 2 %: still whole
+  assert(PinRule::kFull > share(2687) && PinRule::kFull <= share(2850));
+  // the clock held back (the runs that lost the picture were at 1885 to 2363): off at that look
+  r = r.after(-1, true, share(1885));
+  assert(!r.pinned);
+  assert(!looks(PinRule().after(-1, true, 1), 1, -1, true, share(2687)).pinned);  // 8 % down is enough
+  // whole again: not before kBackLooks looks in a row
+  assert(!looks(r, kBack - 1, -1, true, share(2914)).pinned);
+  assert(looks(r, kBack, -1, true, share(2914)).pinned);
+  // a clock that comes and goes (a second whole, a look held back) never brings the pin back; nor does it flap
+  PinRule edge = r;
+  int changes = 0;
+  for (int i = 0; i < 3000; i++) {
+    const PinRule next = edge.after(-1, true, i % 11 == 10 ? share(2687) : share(2914));
+    changes += next.pinned != edge.pinned;
+    edge = next;
+  }
+  assert(!edge.pinned && changes == 0);
+  // ... and one that is whole five seconds in six changes the pin once each way in those six
+  edge = r, changes = 0;
+  for (int i = 0; i < 3000; i++) {
+    const PinRule next = edge.after(-1, true, i % 60 >= 50 ? share(2687) : share(2914));
+    changes += next.pinned != edge.pinned;
+    edge = next;
+  }
+  assert(changes >= 98 && changes <= 100);
+  // a watch begun on a warm phone: not pinned until the clock has been whole that long
+  r = PinRule().after(-1, true, share(1885));
+  assert(!r.pinned && !looks(r, kBack - 1, -1, true, 1).pinned && looks(r, kBack, -1, true, 1).pinned);
+  // a clock that cannot be read counts as whole (the caller gives 1), as before there was this rule
+  assert(PinRule().after(-1, true, 1).pinned);
+  // no core faster than the others: never by itself
+  assert(!looks(PinRule(), 100, -1, false, 1).pinned);
+  // forced: always, whatever the clock or the cores; never, likewise; and back to the rule, the first look decides
+  assert(looks(PinRule(), 3, 1, true, share(1885)).pinned && looks(PinRule(), 3, 1, false, share(1885)).pinned);
+  assert(!looks(PinRule(), 3, 0, true, 1).pinned && !looks(looks(PinRule(), 3, 1, true, 1), 1, 0, true, 1).pinned);
+  assert(looks(looks(PinRule(), 3, 0, true, 1), 1, -1, true, 1).pinned);
+  assert(!looks(looks(PinRule(), 3, 1, true, 1), 1, -1, true, share(1885)).pinned);
+}
+
 static void test_gain_control() {
   GainControl g(12, 49.4);
   assert(g.update(150) == 12 && g.update(86) == 12 && g.update(259) == 12);  // in range: nothing
   assert(g.update(75) == 18);    // 6 dB low
-  assert(g.update(1) == 18);     // the stretch after a change is skipped
-  assert(g.update(150) == 18);
+  assert(g.update(150) == 18);   // (the stretch a change falls in is the radio's to leave out: its stamps)
   assert(g.update(2) == 24);     // far too low: at most 6 dB up at a time
-  g.update(150);
   assert(g.update(300) == 18);   // 6 dB high
-  g.update(150);
   assert(g.update(1250) == 0);   // overloaded: 18 dB down, stopped by the bottom
-  assert(g.update(150) == 0 && g.update(2000) == 0);  // no skip without a change
-  GainControl hot(49.4, 49.4);   // the VTX comes on while the gain sits at the top
-  assert(std::fabs(hot.update(1250) - 31.4) < 1e-9);
-  hot.update(1250);
-  assert(std::fabs(hot.update(900) - 15.4) < 1e-9);
-  GainControl top(48, 49.4);
-  assert(top.update(1) == 49.4 && top.update(1) == 49.4 && top.update(1) == 49.4);
+  assert(g.update(150) == 0 && g.update(2000) == 0);  // nothing below the bottom
+  GainControl hot(49.4, 49.4);   // the VTX comes on while the gain sits at the top: kTop, not the receiver's 49.4
+  assert(hot.gain() == GainControl::kTop);
+  assert(hot.update(1250) == 18);
+  GainControl top(30, 49.4);
+  assert(top.update(1) == 36 && top.update(1) == 36 && top.update(1) == 36);
+  GainControl small(12, 20);     // a receiver whose top is under kTop: its own
+  assert(small.update(1) == 18 && small.update(1) == 20);
   GainControl none(12, 0);       // a receiver without a gain range (the simulator)
   assert(none.update(1e4) == 0);
 }
 
+// A carrier of `size` counts turning through every phase, cut off at +-limit as the chip's converter does.
+static std::vector<std::complex<float>> carrier(float size, float limit) {
+  std::vector<std::complex<float>> v(8192);
+  for (size_t i = 0; i < v.size(); i++) {
+    const float p = 0.37f * static_cast<float>(i);
+    v[i] = {std::clamp(size * std::cos(p), -limit, limit), std::clamp(size * std::sin(p), -limit, limit)};
+  }
+  return v;
+}
+
+// An analog watch's Auto gain (analog_gain.h, fpvDROID's rule) as watch_gain_analog drives it: banks every 5 ms of a
+// carrier whose size at the top rung is `top` counts rms (15 dB less a rung down), less the DC line the chip adds,
+// the stream held by the receiver's limiter at 1300. Starts at 30 dB; a strong signal goes down a rung after a second
+// at the ceiling; a collapse takes it back up on a glance, two rungs from the bottom; a step down undone soon doubles
+// the next wait.
+static void test_analog_gain() {
+  AnalogGain g;
+  LevelReading level;
+  int64_t t = 0;
+  // fed until the gain changes or `ms` have gone by; true: it changed
+  const auto feed = [&](float top, int64_t ms) {
+    for (const int64_t end = t + ms; t < end; t += 5) {
+      const float size = std::min(top * std::pow(10.f, float(g.db() - AnalogGain::kTop) / 20), 1300.f);
+      std::vector<std::complex<float>> v = carrier(size, 1e9f);
+      for (auto &x : v) x += std::complex<float>(10, -7);  // the chip's DC line: left out of the size
+      LevelReading::Looked la;
+      LevelReading::look(v.data(), v.size(), la);
+      level.add(la, nullptr, t);
+      bool changed = false;
+      if (const auto gl = level.glance(t); gl && g.glanced(*gl, t)) changed = true;
+      else if (const auto r = level.reading(t)) changed = g.read(r->size, r->len, t);
+      if (changed) {
+        g.forget();
+        level.restart();
+        return true;
+      }
+    }
+    return false;
+  };
+  assert(g.db() == AnalogGain::kTop);
+  assert(!feed(20, 3000) && g.db() == AnalogGain::kTop);  // weak: stays at the top
+  assert(!feed(500, 3000));                               // strong but under the ceiling: stays
+  int64_t t0 = t;
+  assert(feed(5000, 3000) && g.db() == AnalogGain::kMid);  // at the ceiling: down a rung ...
+  assert(t - t0 >= AnalogGain::kDownMs && t - t0 <= AnalogGain::kDownMs + 2 * LevelReading::kWindowMs + 10);
+  t0 = t;
+  assert(feed(5000, 3000) && g.db() == AnalogGain::kLow);  // ... and the next after its own second
+  t0 = t;
+  assert(feed(20, 1000) && g.db() == AnalogGain::kTop);    // a collapse (behind a wall): two rungs up ...
+  assert(t - t0 <= 2 * LevelReading::kGlanceMs + 5);       // ... within a glance or two
+  // that step up undid a step down within kBounceMs: the next wait down is twice as long
+  t0 = t;
+  assert(feed(5000, 5000) && g.db() == AnalogGain::kMid && t - t0 >= 2 * AnalogGain::kDownMs);
+  // the size read is the carrier's alone, the DC line out (from the second reading on)
+  LevelReading lr;
+  std::vector<std::complex<float>> v = carrier(100, 1e9f);
+  for (auto &x : v) x += std::complex<float>(30, 30);
+  std::optional<LevelReading::Reading> r;
+  for (int64_t tt = 0; tt <= 3 * LevelReading::kWindowMs; tt += 5) {
+    LevelReading::Looked la;
+    LevelReading::look(v.data(), v.size(), la);
+    lr.add(la, nullptr, tt);
+    if (auto x = lr.reading(tt)) r = x;
+  }
+  assert(r && std::fabs(r->size - 100) < 2);
+}
+
+// The chip's centre for an analog watch: beside the carrier at 40 MS/s, the nearest at 20.
+static void test_analog_centre() {
+  assert(analog_centre(5769e6, 40e6) == 5775e6);  // R4: 6 MHz under its centre
+  assert(analog_centre(5769e6, 20e6) == 5770e6);
+  for (double hz = 5362e6; hz <= 5945e6; hz += 0.5e6) {
+    const double c = analog_centre(hz, 40e6), d = std::fabs(hz - c);
+    assert(std::fmod(c, 5e6) == 0 && d >= 4.5e6 && d <= 7.5e6);
+    assert(std::fabs(hz - analog_centre(hz, 20e6)) <= 2.5e6);
+  }
+}
+
 int main() {
+  test_analog_centre();
   test_gain_control();
+  test_analog_gain();
   test_scan_nothing_ever();
   test_scan_nothing_keeps_watched_channel();
   test_scan_best_first();
   test_scan_merge_rule();
+  test_scan_hdz_edge_is_not_a_pilot();
   test_scan_prefers_watched_over_best();
   test_scan_old_pilots_not_auto_watched();
   test_scan_back_to_blind_watch();
@@ -230,8 +422,10 @@ int main() {
   test_snr_bars();
   test_fault_window();
   test_evm_bars();
-  test_raceband();
+  test_hdz_channels();
+  test_picture_grade();
   test_keep_on_core();
+  test_front_end_pin();
   std::puts("radio_unit: ok");
   return 0;
 }

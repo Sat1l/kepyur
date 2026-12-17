@@ -40,6 +40,7 @@ private:
   double _fs;
   bool _colour;  // DecoderOpts::colour
   Biquad _lp_sync;                          // the sync path: 1 MHz
+  FourAhead _sync_four;  // ... with raw (no chain to ride in), four samples a step (fpvDROID's: biquad.h)
   Biquad _lp_luma, _lp_luma2, _luma_notch;  // brightness
   Biquad _cl_r1, _cl_r2, _cl_i1, _cl_i2;    // colour
   std::complex<float> _lo{1, 0}, _lo_step{1, 0};

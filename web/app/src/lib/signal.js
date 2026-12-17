@@ -66,20 +66,20 @@ export class SignalTracker {
       return r;
     });
 
-    let left = Tone.NONE, right = Tone.NONE;
-    const both = (t) => { left = Math.max(left, t); right = Math.max(right, t); };
+    let edge = Tone.NONE; // all four edges: the picture, not the antennas (their rows say those)
+    const both = (t) => { edge = Math.max(edge, t); };
     let fpsTone = Tone.MUTED, latTone = Tone.MUTED, stutter = 0;
     if (locked) {
       fpsTone = Tone.TEXT; latTone = Tone.TEXT;
-      if (antennas[0]?.tone === Tone.CAUTION) left = Tone.CAUTION;
-      if (antennas[1]?.tone === Tone.CAUTION) right = Tone.CAUTION;
+      if (w.poor) both(Tone.CAUTION); // the decoder calls the picture hard to fly on
       if (w.latencyMs > 0) { // 0: not measured yet
         if (w.latencyMs > this.#minLat + LAT_RISE_MS) latTone = Tone.CAUTION;
         this.#minLat = Math.min(this.#minLat, w.latencyMs);
       }
-      if (w.fps < FPS_DROP * this.#maxFps || w.dropped > this.#lastDropped) fpsTone = Tone.CAUTION;
+      const fpsDrop = w.fps < FPS_DROP * this.#maxFps;
+      if (fpsDrop || w.dropped > this.#lastDropped) fpsTone = Tone.CAUTION; // a dropped frame alone: the readout, not the edges
       this.#maxFps = Math.max(this.#maxFps, w.fps); this.#lastDropped = w.dropped;
-      if (fpsTone === Tone.CAUTION || latTone === Tone.CAUTION) both(Tone.CAUTION);
+      if (fpsDrop || latTone === Tone.CAUTION) both(Tone.CAUTION);
       if (nowMs < this.#backUntil) both(Tone.ACCENT);
       // a held HDZero frame: the readout says so, the edges stay calm
       if (hdz && s.frameAgeMs != null && s.frameAgeMs > STUTTER_MS) { stutter = s.frameAgeMs; fpsTone = Tone.CAUTION; }
@@ -96,6 +96,8 @@ export class SignalTracker {
         : s.mode === 'scan' ? { title: 'Scanning…', detail: `step ${s.scanStep} of ${s.scanSteps}`, tone: Tone.TEXT }
           : usbBad ? { title: 'USB link unstable', detail: '', tone: Tone.CRITICAL }
             : tuning ? { title: 'Tuning', detail: ch, tone: Tone.TEXT }
+              // HDZero in a mode the decoder does not take: no picture will come until the pilot changes it
+              : s.undecoded != null && waiting ? { title: `Can't show ${s.undecoded}`, detail: 'set the VTX to 720p60, 540p90 or 1080p30', tone: Tone.CAUTION }
               : searching ? { title: 'Searching', detail: ch, tone: Tone.CAUTION }
                 : lost ? { title: 'Signal lost', detail: 'picture returns by itself', tone: Tone.CRITICAL }
                   : s.mode === 'idle' && s.pilots.length === 0 ? { title: 'No signal', detail: '', tone: Tone.TEXT }
@@ -104,7 +106,7 @@ export class SignalTracker {
       channel: ch, antennas,
       fps: locked ? w.fps.toFixed(1) : '—', fpsTone,
       lat: locked ? `${w.latencyMs.toFixed(0)} ms` : '—', latTone,
-      left, right, pulse: left === Tone.CRITICAL || right === Tone.CRITICAL, pill,
+      edge, pulse: edge === Tone.CRITICAL, pill,
       // static only until this channel's first picture: after a loss the last frame stays (where it went down)
       showStatic: !locked && !this.#lockedSinceTune, stutterMs: stutter,
       temp: s.vtxTemp != null && locked && hdz ? `${s.vtxTemp}/8` : null,

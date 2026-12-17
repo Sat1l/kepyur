@@ -4,9 +4,9 @@ import { SignalTracker, Tone, AppState, Sheet, sheetFor } from './signal.js';
 import { ANALOG, HDZERO } from './kinds.js';
 
 function st({ mode = 'watch', kind = ANALOG, locked = true, ant = [24.0, 18.0], snr = null, fps = 59.9, lat = 38.0, dropped = 0,
-  usb = 'ok', frameAge = null, step = 0, steps = 0, pilots = [], active = null, vtxTemp = null, vtxHot = false } = {}) {
+  usb = 'ok', frameAge = null, step = 0, steps = 0, pilots = [], active = null, vtxTemp = null, vtxHot = false, poor = false } = {}) {
   const watch = mode === 'watch'
-    ? { kind, mhz: 5695.0, name: 'R2', locked, fps, bars: 4, antennas: Math.max(ant.length, 1), latencyMs: lat, dropped, usb } : null;
+    ? { kind, mhz: 5695.0, name: 'R2', locked, fps, bars: 4, antennas: Math.max(ant.length, 1), latencyMs: lat, dropped, usb, poor } : null;
   return { mode, freqHz: 5695e6, scanStep: step, scanSteps: steps, watch, antSnrDb: ant, snrDb: snr, frameAgeMs: frameAge, pilots,
     dspLoad: 0.4, dropped: 0, decodeDropped: 0, gainDb: 30, latency: {}, chip: 'x', usb3: true, vtxTemp, vtxHot, antActive: active };
 }
@@ -40,7 +40,7 @@ test('no_active_no_mark', () => {
 
 test('good_signal_no_warnings', () => {
   const v = new SignalTracker().update(st(), 0, false);
-  expect(v.left).toBe(Tone.NONE); expect(v.right).toBe(Tone.NONE); expect(v.pill).toBeNull(); expect(v.showStatic).toBe(false);
+  expect(v.edge).toBe(Tone.NONE); expect(v.pill).toBeNull(); expect(v.showStatic).toBe(false);
   expect(v.antennas.map((a) => a.letter)).toEqual(['A', 'B']);
   expect(v.antennas.map((a) => a.text)).toEqual(['24 dB', '18 dB']);
   expect(v.antennas.every((a) => a.tone === Tone.TEXT)).toBe(true);
@@ -59,22 +59,38 @@ test('vtx_temp_only_on_a_locked_hdzero_link', () => {
   expect(new SignalTracker().update(hdz({ vtxTemp: 8, vtxHot: true }), 0, false).tempTone).toBe(Tone.CRITICAL);
 });
 
-test('weak_b_amber_right_only', () => {
-  const v = new SignalTracker().update(st({ ant: [24.0, 9.0] }), 0, false);
-  expect(v.left).toBe(Tone.NONE); expect(v.right).toBe(Tone.CAUTION);
-  expect(v.antennas[0].tone).toBe(Tone.TEXT); expect(v.antennas[1].tone).toBe(Tone.CAUTION);
+test('weak_antenna_clear_picture_no_edge', () => {
+  // the edges go by the picture: weak antennas show in their rows alone
+  const v = new SignalTracker().update(st({ ant: [8.0, 9.0] }), 0, false);
+  expect(v.edge).toBe(Tone.NONE);
+  expect(v.antennas.every((r) => r.tone === Tone.CAUTION)).toBe(true);
 });
 
-test('both_weak_amber_both', () => {
-  const v = new SignalTracker().update(st({ ant: [8.0, 9.0] }), 0, false);
-  expect(v.left).toBe(Tone.CAUTION); expect(v.right).toBe(Tone.CAUTION);
-  expect(v.antennas.every((a) => a.tone === Tone.CAUTION)).toBe(true);
+test('poor_picture_amber_edge', () => {
+  const v = new SignalTracker().update(st({ poor: true }), 0, false);
+  expect(v.edge).toBe(Tone.CAUTION); expect(v.pulse).toBe(false);
+  expect(v.antennas.every((r) => r.tone === Tone.TEXT)).toBe(true);
+});
+
+test('poor_while_unlocked_is_not_amber', () => {
+  const t = new SignalTracker();
+  t.tuned(0); t.update(st(), 500, false);
+  expect(t.update(st({ locked: false, poor: true }), 3000, false).edge).toBe(Tone.CRITICAL);
+});
+
+test('poor_beats_back', () => {
+  const back = (poor) => {
+    const t = new SignalTracker();
+    t.tuned(0); t.update(st(), 500, false); t.update(st({ locked: false }), 3000, false);
+    return t.update(st({ poor }), 4000, false).edge;
+  };
+  expect(back(true)).toBe(Tone.CAUTION); expect(back(false)).toBe(Tone.ACCENT);
 });
 
 test('hdzero_uses_its_own_threshold', () => {
   // 12 dB is weak for analog, a working picture for HDZero
   const v = new SignalTracker().update(st({ kind: HDZERO, ant: [12.0, 12.0] }), 0, false);
-  expect(v.left).toBe(Tone.NONE); expect(v.right).toBe(Tone.NONE);
+  expect(v.edge).toBe(Tone.NONE);
 });
 
 test('one_antenna_only_a_row', () => {
@@ -86,30 +102,34 @@ test('latency_rising_after_baseline', () => {
   const t = new SignalTracker();
   t.update(st({ lat: 38.0 }), 0, false);
   const v = t.update(st({ lat: 96.0 }), 500, false);
-  expect(v.latTone).toBe(Tone.CAUTION); expect(v.left).toBe(Tone.CAUTION); expect(v.right).toBe(Tone.CAUTION);
+  expect(v.latTone).toBe(Tone.CAUTION); expect(v.edge).toBe(Tone.CAUTION);
 });
 
 test('frames_dropping', () => {
   const t = new SignalTracker();
   t.update(st({ fps: 59.9 }), 0, false);
   const v = t.update(st({ fps: 41.8 }), 500, false);
-  expect(v.fpsTone).toBe(Tone.CAUTION); expect(v.left).toBe(Tone.CAUTION); expect(v.right).toBe(Tone.CAUTION);
-  // watch.dropped growing counts too
+  expect(v.fpsTone).toBe(Tone.CAUTION); expect(v.edge).toBe(Tone.CAUTION);
+});
+
+test('dropped_frame_alone_no_edge', () => {
+  // watch.dropped growing turns the readout amber, not the edges
   const u = new SignalTracker();
   u.update(st({ dropped: 3 }), 0, false);
-  expect(u.update(st({ dropped: 5 }), 500, false).fpsTone).toBe(Tone.CAUTION);
+  const v = u.update(st({ dropped: 5 }), 500, false);
+  expect(v.fpsTone).toBe(Tone.CAUTION); expect(v.edge).toBe(Tone.NONE);
 });
 
 test('usb_unstable_critical', () => {
   const v = new SignalTracker().update(st({ usb: 'unstable' }), 0, false);
-  expect(v.left).toBe(Tone.CRITICAL); expect(v.right).toBe(Tone.CRITICAL); expect(v.fpsTone).toBe(Tone.CAUTION);
+  expect(v.edge).toBe(Tone.CRITICAL); expect(v.fpsTone).toBe(Tone.CAUTION);
   expect(v.pill).toEqual(pill('USB link unstable', '', Tone.CRITICAL)); expect(v.pulse).toBe(true);
 });
 
 test('usb_fallback_steady_caution', () => {
   // 20 MS/s after a fault: a working picture, a warning for the whole watch, not an alarm
   const v = new SignalTracker().update(st({ usb: 'fallback' }), 0, false);
-  expect(v.left).toBe(Tone.CAUTION); expect(v.right).toBe(Tone.CAUTION); expect(v.fpsTone).toBe(Tone.CAUTION);
+  expect(v.edge).toBe(Tone.CAUTION); expect(v.fpsTone).toBe(Tone.CAUTION);
   expect(v.pill).toBeNull(); expect(v.pulse).toBe(false);
   // and it hides nothing: a search still says so
   const t = new SignalTracker();
@@ -144,7 +164,7 @@ test('tuning_then_searching', () => {
   expect(v.fps).toBe('—'); expect(v.fpsTone).toBe(Tone.MUTED); expect(v.lat).toBe('—'); expect(v.showStatic).toBe(true);
   expect(v.antennas[0]).toEqual(row('A', '3 dB', 0.075, Tone.CAUTION));
   expect(v.antennas[1]).toEqual(row('B', '—', 0, Tone.CAUTION));
-  expect(v.left).toBe(Tone.NONE); expect(v.right).toBe(Tone.NONE);
+  expect(v.edge).toBe(Tone.NONE);
   // HDZero's front end reports 0 (or less) while unlocked: no reading, not "0 dB"
   const h = new SignalTracker().update(st({ kind: HDZERO, locked: false, ant: [0.0, -3.0] }), 0, false);
   expect(h.antennas.map((a) => a.text)).toEqual(['—', '—']);
@@ -156,7 +176,7 @@ test('lost_after_lock', () => {
   t.update(st(), 500, false);
   const v = t.update(st({ locked: false }), 3000, false);
   expect(v.pill).toEqual(pill('Signal lost', 'picture returns by itself', Tone.CRITICAL));
-  expect(v.left).toBe(Tone.CRITICAL); expect(v.right).toBe(Tone.CRITICAL); expect(v.pulse).toBe(true);
+  expect(v.edge).toBe(Tone.CRITICAL); expect(v.pulse).toBe(true);
   expect(v.showStatic).toBe(false); // the last frame stays: where it went down
   expect(v.antennas.every((a) => a.text === 'lost' && a.fraction === 0 && a.tone === Tone.CRITICAL)).toBe(true);
   expect(v.fps).toBe('—'); expect(v.lat).toBe('—');
@@ -168,9 +188,9 @@ test('back_then_calm', () => {
   t.update(st(), 500, false);
   t.update(st({ locked: false }), 3000, false);
   const v = t.update(st(), 4000, false);
-  expect(v.left).toBe(Tone.ACCENT); expect(v.right).toBe(Tone.ACCENT); expect(v.pill).toBeNull(); expect(v.pulse).toBe(false);
+  expect(v.edge).toBe(Tone.ACCENT); expect(v.pill).toBeNull(); expect(v.pulse).toBe(false);
   const w = t.update(st(), 5600, false);
-  expect(w.left).toBe(Tone.NONE); expect(w.right).toBe(Tone.NONE);
+  expect(w.edge).toBe(Tone.NONE);
 });
 
 test('unplugged_critical', () => {
@@ -178,7 +198,7 @@ test('unplugged_critical', () => {
   t.update(st(), 0, false);
   const v = t.update(st(), 500, true);
   expect(v.pill).toEqual(pill('Adapter unplugged', 'plug it back in', Tone.CRITICAL));
-  expect(v.left).toBe(Tone.CRITICAL); expect(v.right).toBe(Tone.CRITICAL); expect(v.showStatic).toBe(false);
+  expect(v.edge).toBe(Tone.CRITICAL); expect(v.showStatic).toBe(false);
   expect(v.antennas.every((a) => a.text === 'lost')).toBe(true); expect(v.pulse).toBe(true);
 });
 
@@ -193,18 +213,18 @@ test('static_only_before_a_picture', () => {
 
 test('worst_wins', () => {
   const v = new SignalTracker().update(st({ ant: [24.0, 9.0], usb: 'unstable' }), 0, false);
-  expect(v.right).toBe(Tone.CRITICAL); expect(v.left).toBe(Tone.CRITICAL);
-  // a weak antenna beats the "back" accent
+  expect(v.edge).toBe(Tone.CRITICAL);
+  // a weak antenna is no longer an edge: the "back" accent shows
   const t = new SignalTracker();
   t.tuned(0); t.update(st(), 500, false); t.update(st({ locked: false }), 3000, false);
   const b = t.update(st({ ant: [24.0, 9.0] }), 4000, false);
-  expect(b.left).toBe(Tone.ACCENT); expect(b.right).toBe(Tone.CAUTION);
+  expect(b.edge).toBe(Tone.ACCENT);
 });
 
 test('hdzero_stutter', () => {
   const v = new SignalTracker().update(st({ kind: HDZERO, frameAge: 180 }), 0, false);
   expect(v.stutterMs).toBe(180); expect(v.fpsTone).toBe(Tone.CAUTION);
-  expect(v.left).toBe(Tone.NONE); expect(v.right).toBe(Tone.NONE);
+  expect(v.edge).toBe(Tone.NONE);
   expect(new SignalTracker().update(st({ frameAge: 180 }), 0, false).stutterMs).toBe(0);
   expect(new SignalTracker().update(st({ kind: HDZERO, frameAge: 40 }), 0, false).stutterMs).toBe(0);
 });
@@ -231,7 +251,7 @@ test('antenna_nan_is_empty', () => {
   const v = new SignalTracker().update(st({ ant: [24.0, NaN] }), 0, false);
   const b = v.antennas[1];
   expect(b.fraction).toBe(0); expect(b.text).toBe('—'); expect(b.tone).toBe(Tone.CAUTION);
-  expect(v.left).toBe(Tone.NONE); expect(v.right).toBe(Tone.CAUTION);
+  expect(v.edge).toBe(Tone.NONE);
 });
 
 test('idle_holds_the_panel_open', () => {
@@ -244,4 +264,20 @@ test('unplugged_while_flying_keeps_video_view', () => {
   expect(sheetFor(AppState.NO_ADAPTER, 'watch', true)).toBe(Sheet.NONE);
   expect(sheetFor(AppState.NO_ADAPTER, 'idle', false)).toBe(Sheet.STATUS_CARD);
   expect(sheetFor(AppState.SWITCHING, 'watch', true)).toBe(Sheet.STATUS_CARD);
+});
+
+// the VTX is in a mode the decoder does not take: no picture comes, and the pill says which mode instead of searching
+test('a_mode_not_decoded_is_named', () => {
+  const t = new SignalTracker();
+  t.tuned(0);
+  const s = { ...st({ kind: HDZERO, locked: false }), undecoded: '720p50' };
+  expect(t.update(s, 2500, false).pill).toEqual(pill("Can't show 720p50", 'set the VTX to 720p60, 540p90 or 1080p30', Tone.CAUTION));
+  // also after a picture was there (the pilot changed the mode in flight): not "Signal lost"
+  const u = new SignalTracker();
+  u.tuned(0); u.update(st({ kind: HDZERO }), 500, false);
+  expect(u.update(s, 9000, false).pill?.title).toBe("Can't show 720p50");
+  // a picture is a picture
+  expect(new SignalTracker().update({ ...st({ kind: HDZERO }), undecoded: '720p50' }, 0, false).pill).toBeNull();
+  // and it is said of the watch: not on the idle screen after Stop (the status keeps the last watch's word)
+  expect(t.update({ ...st({ mode: 'idle' }), undecoded: '720p50' }, 12000, false).pill?.title).toBe('No signal');
 });

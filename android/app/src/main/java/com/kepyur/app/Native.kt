@@ -33,9 +33,9 @@ object Native {
     /** The standard 5.8 GHz channels as JSON, [{"name":"R1","mhz":5658}, ...]: for tuning to one by name. */
     @JvmStatic external fun channels(): String
     @JvmStatic external fun streamTest(rateSel: Int, seconds: Double)
-    /** Debug, analog: the rate watch uses (2 = 20 MS/s, 1 = 40 MS/s), from the next watch on. */
+    /** Analog: the rate watch uses (2 = 20 MS/s, 1 = 40 MS/s with the chip tuned beside the channel), from the next watch on. */
     @JvmStatic external fun setWatchRate(rateSel: Int)
-    /** Gain from the next tune on: 999 = each system's own way (the default: analog the chip's AGC, HDZero following
+    /** Gain from the next tune on: 999 = each system's own way (the default: analog a fixed gain that goes down while clipped, HDZero following
      *  the signal); 0..49 = fixed, dB; < 0 = the chip's AGC for both. */
     @JvmStatic external fun setGain(db: Double)
     /** Analog: NTSC chroma comb (fewer rainbows on OSD text, ~60 % more decode CPU), from the next watch on. */
@@ -58,6 +58,8 @@ object Native {
     @JvmStatic external fun setSurface(surface: Surface?, front: Boolean)
     /** Settings' Low latency: the picture in strips where the front buffer is drawn into (the default), or whole. */
     @JvmStatic external fun setStrips(on: Boolean)
+    /** Debug, analog: the adapter's DC filter undone on the watched stream (on by default), from the next samples. */
+    @JvmStatic external fun setBlindSpotRepair(on: Boolean)
     /** The surface given is a Quest layer: it takes strips too, each posted as it comes (HDZero's larger ones). */
     @JvmStatic external fun setLayerStrips(on: Boolean)
     /** The display's refresh rate now (the latency's "screen" stage). */

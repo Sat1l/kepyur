@@ -7,7 +7,7 @@
 //
 // Commands (one line of text each, as com.kepyur.app.Native), every one answered by a "reply" event:
 //   usb3                       switch an 8812BU at USB 2 to USB 3 (it re-enumerates); text = wifi-sdr's result name
-//   open                       bring the adapter up (~3 s); watches at 40 MS/s (analog falls back to 20 on faults)
+//   open                       bring the adapter up (~3 s); HDZero watches at 40 MS/s Wide or 20 MS/s Narrow
 //   close | idle
 //   scan SYSTEMS HZ KIND       scan (1 analog, 2 HDZero, 3 both), then watch the pilot at HZ/KIND if listed, ...
 //   stop                       end a scan now
@@ -15,7 +15,7 @@
 //   channels                   text = the standard channels, [{"name":"R1","mhz":5658}, ...]
 //   diversity 0|1|2            one / combine / best, from the next watch
 //   comb 0|1                   NTSC chroma comb, from the next watch
-//   watchrate 1|2              analog watch at 40 / 20 MS/s (?debug)
+//   watchrate 1|2              analog watch at 40 / 20 MS/s, from the next watch (Settings' Analog at 40 MS/s)
 //   test RATE_SEL SECS         stream test (?debug)
 // Events: "status" every 250 ms; "osd" (HDZero, cols, rows, cells) whenever the watched VTX's screen changes.
 #include <emscripten.h>

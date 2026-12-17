@@ -102,6 +102,57 @@ void check(bool ok, const char *what, double got, double limit) {
   std::printf("%s %-48s %7.3f (limit %.2f)\n", ok ? "ok  " : "FAIL", what, got, limit);
   g_fail += !ok;
 }
+
+// A weak signal on noise like the adapter's: a little heavier-tailed than Gaussian (M4 / M2^2 = 2.15), which M2M4
+// reads as less than no carrier. The carrier is 8.2 dB under the noise, so neither antenna's estimate reads one, yet
+// one antenna has the picture: first neither (banks 0-60), then B (60-260), then A (260-460). Combining fell back to
+// A alone and lost B's picture; now the stream is the antenna with the carrier. (fpvDROID's test, f565441.)
+// How much of the stream is an antenna, from sample `from`: per block, |out . conj(antenna)| over
+// sqrt(|out|^2 |antenna|^2), the mean over the blocks.
+void weak_signal_uses_the_antenna_with_the_carrier() {
+  constexpr size_t kBank = 8192, kBlk = 1024, kB = 60 * kBank, kA = 260 * kBank, n = 460 * kBank;
+  std::mt19937 rng(31);
+  std::normal_distribution<float> nd(0.f, 1.f);
+  std::bernoulli_distribution coin(0.5);
+  const float g = std::sqrt(0.15f * 200);  // S / N = 0.15 on noise of power 200
+  std::vector<cf> a(n), b(n);
+  double u = 0, p = 0;
+  for (size_t i = 0; i < n; i++) {
+    u += (1.74 * nd(rng) - u) * 0.1;
+    p += u;
+    const cf carrier(static_cast<float>(g * std::cos(p)), static_cast<float>(g * std::sin(p)));
+    const auto noise = [&] {
+      const float k = 10 * std::sqrt(coin(rng) ? 1.274f : 0.726f);
+      return cf(k * nd(rng), k * nd(rng));
+    };
+    a[i] = noise() + (i >= kA ? carrier : cf{});
+    b[i] = noise() + (i >= kB && i < kA ? carrier : cf{});
+  }
+  std::vector<cf> out = a;
+  Combiner comb(0, false, 40e6);
+  comb.process(out.data(), b.data(), n);
+  const auto part = [&](const std::vector<cf> &ant, size_t from, size_t to) {
+    double sum = 0;
+    size_t blocks = 0;
+    for (size_t at = from; at + kBlk <= to; at += kBlk, blocks++) {
+      std::complex<double> dot{};
+      double po = 0, pp = 0;
+      for (size_t i = at; i < at + kBlk; i++) {
+        dot += std::complex<double>(out[i]) * std::conj(std::complex<double>(ant[i]));
+        po += std::norm(out[i]), pp += std::norm(ant[i]);
+      }
+      sum += std::abs(dot) / std::sqrt(po * pp + 1e-30);
+    }
+    return sum / blocks;
+  };
+  check(part(b, 200 * kBank, kA) > 0.6, "weak carrier on B alone: B's part of the stream", part(b, 200 * kBank, kA), 0.6);
+  // (The antenna without the carrier: under 0.2 while the estimates were of the whole stream and read no carrier here
+  // at all, so that the other was used alone. Of the band around the carrier they read one now and then, by chance on
+  // the empty antenna too, and the two are combined then: 0.24 of the stream, which costs the picture 0.3 dB.)
+  check(part(a, 200 * kBank, kA) < 0.3, "weak carrier on B alone: A's part of the stream", part(a, 200 * kBank, kA), 0.3);
+  check(part(a, 400 * kBank, n) > 0.6, "then on A alone: A's part of the stream", part(a, 400 * kBank, n), 0.6);
+  check(part(b, 400 * kBank, n) < 0.3, "then on A alone: B's part of the stream", part(b, 400 * kBank, n), 0.3);
+}
 }  // namespace
 
 int main() {
@@ -156,5 +207,6 @@ int main() {
   worst = 0;
   for (int i = 0; i < kN; i++) worst = std::max<double>(worst, std::abs(y1[i] - y2[i]));
   check(worst < 0.05, "select, chunks of 8192 against 777: largest difference", worst, 0.05);
+  weak_signal_uses_the_antenna_with_the_carrier();
   return g_fail ? 1 : 0;
 }

@@ -8,8 +8,8 @@ for tool in cmake ninja pkg-config; do
   command -v "$tool" >/dev/null || { echo "Install the build dependencies: brew install cmake ninja pkg-config libusb" >&2; exit 1; }
 done
 pkg-config --exists libusb-1.0 || { echo "Install libusb: brew install libusb" >&2; exit 1; }
-git submodule update --init third_party/wifi-sdr
-git -C third_party/wifi-sdr submodule update --init external/devourer
+git submodule update --init third_party/archer-sdr
+git -C third_party/archer-sdr submodule update --init external/devourer
 
 tc="$root/build/toolchain"
 prefix=${KEPYUR_MIPS_PREFIX:-mipsel-linux-gnu-}
@@ -47,7 +47,7 @@ export KEPYUR_MIPS_PREFIX="$prefix"
 cpu_flag=-mcpu=native
 if [[ $(uname -m) == x86_64 ]]; then cpu_flag=-march=native; fi
 cmake -S native -B build/macos -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
-  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG $cpu_flag" -DKEPYUR_RADIO=ON "$@"
+  -DCMAKE_CXX_FLAGS_RELEASE="-O3 -DNDEBUG $cpu_flag" -DKEPYUR_RADIO=ON -DKEPYUR_ARCHER=ON "$@"
 cmake --build build/macos --target Kepyur kp_live kp_sim kp_replay hdz_replay
 app="$root/build/macos/Kepyur.app"
 exe="$app/Contents/MacOS/Kepyur"

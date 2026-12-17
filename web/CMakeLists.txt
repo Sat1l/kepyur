@@ -25,7 +25,8 @@ target_compile_options(kepyur_dsp PRIVATE -O3 -ffast-math)
 # HDZero (native/dsp/hdz/README.md): plain C++ with compiler vector types, so -msimd128 vectorises it here too
 add_library(kepyur_hdz STATIC ${ROOT}/native/dsp/hdz/tables.cpp ${ROOT}/native/dsp/hdz/blocks.cpp
   ${ROOT}/native/dsp/hdz/resample.cpp ${ROOT}/native/dsp/hdz/fft.cpp ${ROOT}/native/dsp/hdz/frontend.cpp
-  ${ROOT}/native/dsp/hdz/datalink.cpp ${ROOT}/native/dsp/hdz/hdz.cpp ${ROOT}/native/dsp/hdz/select.cpp)
+  ${ROOT}/native/dsp/hdz/datalink.cpp ${ROOT}/native/dsp/hdz/hdz.cpp ${ROOT}/native/dsp/hdz/select.cpp
+  ${ROOT}/native/dsp/hdz/channel.cpp ${ROOT}/native/dsp/hdz/prefix.cpp ${ROOT}/native/dsp/hdz/doubt.cpp)
 target_include_directories(kepyur_hdz PUBLIC ${ROOT}/native/dsp/hdz)
 target_link_libraries(kepyur_hdz PUBLIC kepyur_dsp)
 target_compile_options(kepyur_hdz PRIVATE -O3 -ffast-math)
@@ -34,7 +35,8 @@ set(LIBUSB_PREFIX "" CACHE PATH "where web/libusb installed libusb-1.0.a")
 # usb_abort.cpp: WebUSB cannot cancel a transfer; a stopped stream's reads are aborted instead (--wrap)
 # both systems; WebUSB carries 40 MS/s (steady on macOS, not on every host: analog falls back to 20 by itself)
 add_executable(kepyur kepyur_web.cpp usb_abort.cpp ${ROOT}/native/radio/radio.cpp ${ROOT}/native/radio/watch_analog.cpp
-  ${ROOT}/native/radio/watch_hdz.cpp ${ROOT}/native/radio/rules.cpp ${ROOT}/native/radio/cores.cpp)
+  ${ROOT}/native/radio/watch_hdz.cpp ${ROOT}/native/radio/rules.cpp ${ROOT}/native/radio/cores.cpp
+  ${ROOT}/native/radio/blind_spot_repair.cpp ${ROOT}/native/radio/analog_gain.cpp)
 target_include_directories(kepyur PRIVATE ${ROOT}/native/radio)
 target_compile_options(kepyur PRIVATE -O2 -Wall)
 target_link_libraries(kepyur kepyur_hdz kepyur_dsp wsdrcore)

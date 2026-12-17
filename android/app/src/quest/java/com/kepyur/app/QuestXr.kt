@@ -9,8 +9,8 @@ object QuestXr {
     /** Ends the session and joins the thread. */
     @JvmStatic external fun stop()
     @JvmStatic external fun setView(passthrough: Boolean, sizeDeg: Float, distanceM: Float)
-    /** The camera's rate (0: not known): the headset's refresh follows it. */
-    @JvmStatic external fun followVideo(fps: Int)
+    /** The camera's rate (0: not known): the headset's refresh follows it. wide: its picture is 16:9, not 4:3. */
+    @JvmStatic external fun followVideo(fps: Int, wide: Boolean)
     /** Known once the scene is made (onXrSurfaces). */
     @JvmStatic external fun passthroughAvailable(): Boolean
 }

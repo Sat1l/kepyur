@@ -22,6 +22,9 @@
 #include <vector>
 
 #include "combine.h"
+#include "blind_spot_repair.h"
+#include "analog_gain.h"
+#include "picture_grade.h"
 #include "rules.h"
 #include "spectrum.h"
 #include "video.h"
@@ -31,6 +34,9 @@
 #endif
 #if KP_HDZ
 #include "hdz.h"
+#include "band.h"
+#include "frontend.h"
+#include "mode.h"
 #include "resample.h"
 #include "select.h"
 #endif
@@ -46,15 +52,15 @@ enum class Diversity { One, Combine, Best };
 class Radio {
 public:
   using Clock = std::chrono::steady_clock;
-  // Frames of both systems: analog 720 x 484 / 576 with its standard, HDZero 960 x 720 with std = nullptr.
-  explicit Radio(FrameSink frames, bool correct_hdz_dc_notch = false);
+  // Frames of both systems: analog 720 x 484 / 576 with its standard, HDZero 960 x 720 or 720 x 540 with std = nullptr.
+  explicit Radio(FrameSink frames);
   ~Radio();
   Radio(const Radio &) = delete;
   Radio &operator=(const Radio &) = delete;
 
   // fd >= 0: the adapter behind this usbfs fd (Android); fd < 0: the first 8812BU on the bus (desktop).
   // Blocking (~5 s chip bring-up). Throws std::exception with a user-presentable message.
-  void open(int fd, int bus = -1, const std::string &port = {});
+  void open(int fd);
   void close();
   bool is_open() const;
   bool superspeed() const;
@@ -66,18 +72,23 @@ public:
   // it is dropped and not watched.
   void scan(int systems = kBoth, double prefer_hz = 0, Kind prefer_kind = Kind::Analog);
   // Tune to hz and decode it as `kind`. Needs no scan and nothing has to be there.
-  void watch(double hz, Kind kind, bool nano_540p90 = false);
+  void watch(double hz, Kind kind);
   void stream_test(int rate_sel, double seconds);
   void idle();
   // End a scan now: watch what it has found so far (as when it finishes), else idle. No-op outside a scan.
   void stop_scan();
-  // Debug, analog: the rate watch uses (2 = 20 MS/s, the default; 1 = 40 MS/s); takes effect on the next
-  // watch(). Also clears a 20 MS/s fallback. HDZero is always watched at 40 MS/s.
+  // Analog: the rate watch uses (2 = 20 MS/s, the default; 1 = 40 MS/s, the chip tuned beside the carrier: rules.h
+  // analog_centre; 20 all the same on USB 2); takes effect on the next watch(). Also clears a 20 MS/s fallback.
+  // HDZero sets its rate from the format.
   void set_watch_rate(int rate_sel);
-  // Gain from the next tune on. >= kGainAuto (the default): each system's own way, analog the chip's AGC,
-  // HDZero following the signal level from kGainStart (rules.h GainControl; the chip's AGC steps upset its
-  // equaliser). 0 .. 49: fixed, dB, both systems. < 0: the chip's AGC for both (debug).
-  static constexpr double kGainAuto = 999, kGainStart = 12;
+#if KP_HDZ
+#endif
+  // Gain from the next tune on. >= kGainAuto (the default): each system's own way, analog one of three rungs, 30 dB
+  // for a weak signal, 15 or 0 for one that would reach the receiver's ceiling (analog_gain.h AnalogGain, fpvDROID's;
+  // a scan and the stream test at kGainScan), HDZero following the signal level from kGainStart (rules.h
+  // GainControl); the chip's AGC steps upset both. 0 .. 49: fixed, dB, both systems. < 0: the chip's AGC for both
+  // (debug).
+  static constexpr double kGainAuto = 999, kGainStart = 12, kGainScan = 15;
   void set_gain(double db);
   // Analog: the comb filter (PictureOpts::comb: one 3-line comb over whole lines, NTSC and PAL), taken at the next
   // watch(): fine detail kept, no rainbow fringes on it or on OSD text, for more decode CPU. Off by default.
@@ -86,14 +97,19 @@ public:
   // lines at a time, PictureOpts::strips; HDZero kHdzStripRows picture rows), from the next field or frame on.
   // For a sink that puts a strip on the screen at once: through a queue that shows every picture in turn it only costs.
   void set_strips(bool on) { _strips = on; }
-  // Nano 90: show early rows when reception is clean. The sink must accept previews and restore updates.
-  void set_nano_progressive(bool on) { _nano_progressive = on; }
-  // Nano 90 complete frames: conceal isolated chroma errors with the preceding accepted picture.
-  void set_nano_chroma_repair(bool on) { _nano_chroma_repair = on; }
-  void set_nano_chroma_denoise(bool on) { _nano_chroma_denoise = on; }
+  // Analog: the adapter's DC filter undone on the watched stream (Blind spot repair: blind_spot_repair.h), on by
+  // default. Debug: off to see the picture without it. Takes effect with the next samples.
+  void set_blind_spot_repair(bool on) { _repair.set_wanted(on); }
   // HDZero: how many picture rows a strip has, from the next frame on. kHdzStripRows unless said: 80 lines, 1.9 ms
   // of picture, 9 strips a frame.
   static constexpr int kHdzStripRows = 10;
+  // The picture grade's lines (picture_grade.h: poor past the first, ok again past the second): analog by the sync's
+  // depth over its noise (DecoderStats::sync_snr), HDZero by the share of its 8 x 8 halves damaged (blocks.h).
+  // Set on recordings by where the picture turns hard to fly on (docs/DEVELOPMENT.md, "Picture grade").
+  // shortcut: first guess from recordings, confirm in the air
+  static constexpr float kPoorSyncSnr = 7.f, kOkSyncSnr = 9.f;
+  // shortcut: first guess from recordings, confirm in the air
+  static constexpr float kPoorDamaged = 0.45f, kOkDamaged = 0.30f;
   void set_hdz_strip_rows(int rows) { _hdz_rows = rows; }
   // What a watch does with the adapter's two antennas, from the next watch on (the scan listens on A).
   // One (the default): antenna A. Combine: both combined (analog: added in phase, dsp/combine.h; HDZero: carrier
@@ -124,14 +140,13 @@ public:
   //   frame    the picture's mean age when its frame is complete: half a frame, and the symbols the equalizer
   //            waits for after a frame's last before it finishes that one (from the decoder's constants: 8.6); in
   //            strips (set_strips) half a strip and those symbols: 1.5 (the Quest's larger strips: 2.2)
-  //            Nano 90 reports complete-frame latency, including when its early previews are enabled.
   // Both:
   //   display  what the FrameSink's owner reports with note_display (the app: until the frame is posted to
   //            the screen's queue; with front-buffer drawing: until it is drawn in the buffer the display shows);
   //            0 if it does not
   //   screen   from there to the display lighting it, as note_screen has it (the app, front-buffer drawing: half
   //            a refresh, the mean wait for the scan to pass a line; a Quest layer: half a refresh and the
-  //            runtime's lead; estimates); 0, and not in "latency", where it is not known (the phone
+  //            compositor's take to lit, as measured on one headset; estimates); 0, and not in "latency", where it is not known (the phone
   //            compositor's queue)
   // Not in it: the camera and the transmitter, the adapter and USB before a bank arrives (a bank is 0.2 ms).
   void note_display(double ms) { _display_ms = static_cast<float>(ms); }
@@ -158,6 +173,7 @@ private:
     uint64_t seq;
     uint32_t gen;
     double fs, centre_hz, shift_hz;
+    double gain_db;       // the gain the chip took it at (wifi-sdr's stamp, BankMeta::gain_db; < 0: not known)
     Clock::time_point t;  // when it arrived
   };
   struct ScanStep {
@@ -168,7 +184,8 @@ private:
 
   // ---- shared (radio.cpp) ----
   void dsp_loop();
-  void on_bank(const uint8_t *b, size_t n, uint64_t seq, uint32_t gen, double fs, double centre, double shift);
+  void on_bank(const uint8_t *b, size_t n, uint64_t seq, uint32_t gen, double fs, double centre, double shift,
+               double gain_db);
   void tune(double hz, int rate_sel, Kind kind);
   void handle_scan(Bank &b);
   ScanStep scan_next();  // the step in hand, done capturing; starts the retune to the one after it
@@ -187,23 +204,21 @@ private:
     int bars;           // 0 while not locked
     double load;        // the busiest stage
     double latency_ms;  // 0: none yet
+    bool poor;          // locked, and the picture grade says it is hard to fly on (the apps' edges)
   };
   uint64_t drops() const;  // every queue's, since open()
 
   FrameSink _frames;
-  const bool _correct_hdz_dc_notch;
   std::unique_ptr<wsdr::Receiver> _rx;
   int _fd = -1;                        // what open() was given, for reopen()
-  int _bus = -1;
-  std::string _port;
   std::mutex _rxm;                     // reopen() against close(): the receiver is not theirs at once
   std::atomic<uint64_t> _reopens{0};
   mutable std::mutex _m;  // mode, pilots, status fields below
   Mode _mode = Mode::Idle;
   uint64_t _mode_epoch = 0;  // bumped on every mode change; the DSP thread restarts its state
   double _watch_hz = 0, _req_hz = 0;
+  double _req_centre = 0;  // tune(): the chip's centre where it was put beside the carrier (0: the nearest, as ever)
   Kind _watch_kind = Kind::Analog;
-  bool _watch_nano_540p90 = false;
   int _req_rate = 1;
   int _scan_systems = kBoth;
   double _resume_hz = 0;
@@ -212,6 +227,7 @@ private:
   double _gain_now = -1, _gain_max = 0;  // status: the gain in use (-1: the chip's AGC); the receiver's range
   Diversity _div_req = Diversity::One;  // set_diversity
   int _paths = 1;                       // what the adapter has
+  std::atomic<double> _beside{0};       // tune(): the carrier from the frequency the chip was asked for (Hz)
   std::atomic<int> _ants{1};            // antennas the watch listens to (DSP thread writes)
   std::atomic<int> _ant_active{-1};     // Best: the antenna receiving now (DSP thread writes); -1: not a Best watch
   FaultWindow _faults;            // stream restarts in this watch
@@ -239,9 +255,7 @@ private:
   std::thread _dsp;
   std::atomic<bool> _stop{false};
   std::atomic<bool> _strips{false};   // set_strips
-  std::atomic<bool> _nano_progressive{false};
-  std::atomic<bool> _nano_chroma_repair{false};
-  std::atomic<bool> _nano_chroma_denoise{false};
+  std::atomic<bool> _picture_poor{false};  // the watched system's PictureGrade, as its decode thread last set it
   std::atomic<int> _hdz_rows{kHdzStripRows};  // set_hdz_strip_rows
   std::atomic<float> _display_ms{0};  // note_display
   std::atomic<float> _screen_ms{0};   // note_screen
@@ -253,6 +267,11 @@ private:
   uint64_t _epoch_seen = ~0ull;
   uint32_t _gen_seen = ~0u;  // the stream the watch last had a bank of (~0: none, a reopen sets it so)
   GainControl _agc;          // HDZero's gain follower (here: tune() reads it)
+  AnalogGain _again;         // an analog watch's gain on Auto (tune() reads its pick too) ...
+  LevelReading _level;       // ... the watched stream's size, as its banks give it
+  double _again_hz = 0;      // the carrier those are of
+  bool _again_held = false;  // held at the top rung: 40 MS/s with the carrier off the stream's centre
+  BlindSpotRepair _repair;   // analog: the adapter's DC filter undone, ahead of the combiner (DSP thread)
   // scan
   std::vector<ScanStep> _plan;
   size_t _step = 0;
@@ -286,6 +305,7 @@ private:
   void on_frame(const Frame &f);
   bool watch_fault(double hz);
   void measure_snr(const std::vector<cf> &iq, double fs);
+  void watch_gain_analog(const Bank &b);  // DSP thread: Auto gain, from the bank just unpacked
   void scan_analog(Bank &b);
   void scan_analog_done();
   void unpack(const Bank &b, std::vector<cf> &out, std::vector<cf> *out_b = nullptr);
@@ -339,7 +359,7 @@ private:
 #if KP_HDZ
   // ---- HDZero (watch_hdz.cpp) ----
   // A watch decodes on five threads (six with two antennas combined: the second antenna's resampler is a stage
-  // of its own after the DSP thread; with Diversity::Best that thread idles): the DSP thread resamples (40 -> 27 MS/s), the front-end thread (pinned to the fastest
+  // of its own after the DSP thread; with Diversity::Best that thread idles): the DSP thread resamples (40 -> 27 or 20 -> 17 MS/s), the front-end thread (pinned to the fastest
   // core where one is) finds and corrects each symbol, the equalizer thread turns the symbols into each frame's
   // picture stream, the decode thread and its helper share the rows of the block decoder (picture stream -> RGBX
   // frame, to the FrameSink). No single core keeps up with the whole decoder, and a Quest 3S core held at
@@ -348,19 +368,24 @@ private:
   void start_hdz();              // open(): the threads
   void stop_hdz();               // close(), after the DSP thread is gone
   void reset_hdz();              // DSP thread, on a mode change
-  void begin_watch_hdz();        // DSP thread: a new HDZero watch, before its tune
+  // The band the watch's front end is built for (dsp/hdz/band.h): the wide one, until the samples show the narrow
+  // (540p60) while there is no lock. Written by the DSP thread. The mode inside the band is the front end's business.
+  std::atomic<hdz::Band> _band{hdz::Band::Wide};
+  hdz::BandProbe _probe;  // DSP thread
+  bool detect_hdz();      // DSP thread: true when the band changed (the bank in hand is of the watch before)
+  int begin_watch_hdz();        // DSP thread: a new HDZero watch, before its tune
   void watch_hdz(Bank &b);
   void tick_hdz(double dt);      // DSP thread, once a second
   void log_status_hdz();         // under _m
   void status_hdz(std::ostream &o);  // under _m: "video", "link" and the pipeline's numbers
   WatchNow now_hdz();
   void resample_b_loop();
-  void gain_bank();  // DSP thread: the level of the bank in _hiq, and the gain that follows it
+  void gain_bank(const Bank &b);  // DSP thread: the level of the bank in _hiq, and the gain that follows it
   void frontend_loop();
   void equalize_loop();
   void decode_hdz_loop();
   // equalizer thread: a frame's picture stream so far, its rows row0 <= r < row1 new (all of them, or a strip) -> decode queue
-  void on_cells(const uint8_t *cells, size_t n, int row0, int row1);
+  void on_cells(const uint8_t *cells, size_t n, const hdz::Mode &mode, int row0, int row1);
   void scan_hdz(Bank &b);
   void scan_hdz_done();
 
@@ -369,14 +394,14 @@ private:
   using Stamps = std::array<Clock::time_point, 5>;
   double _level_rms = 0;              // status: the level of the last stretch
   double _level_a = 0, _level_b = 0;  // each antenna's (two antennas; _level_rms is the larger)
-  // front-end thread: 27 MS/s blocks from the DSP thread's resampler, one per bank
+  // front-end thread: 27 or 17 MS/s blocks from the DSP thread's resampler, one per bank
   struct FBlock {
     std::vector<std::complex<float>> y, y_b;  // y_b: antenna B, the same length (empty with one antenna)
     std::vector<int16_t> iq_b;                // antenna B's bank, on its way to its resampler (_bq only)
     uint64_t watch;  // which watch it belongs to (a new one builds a new front end)
+    hdz::Band band;
     double shift;    // where the carrier was before the resampler moved it to 0 Hz (the front end's offset)
     Stamps ts;
-    bool nano_540p90;
   };
   static constexpr size_t kFrontEndQueue = 256;  // ~50 ms
   std::thread _frontend;
@@ -394,9 +419,9 @@ private:
   struct EBatch {
     std::shared_ptr<hdz::FrontEnd> fe;
     std::vector<hdz::EqIn> syms;
+    uint64_t watch;
     bool gap;  // batches before this one were dropped: the frame in progress is lost
     Stamps ts;
-    uint64_t watch;
   };
   static constexpr size_t kEqQueue = 256;  // ~50 ms, about 5 symbols (43 kB) each
   std::thread _equalizer;
@@ -406,31 +431,22 @@ private:
   std::vector<std::vector<hdz::EqIn>> _epool;
   std::atomic<uint64_t> _edropped{0};
   double _eload = 0;  // under _m
-  bool _eq_nano_540p90 = false;  // equalizer thread, from the front end for the batch in hand
-  uint64_t _nano_picture_id = 0;  // equalizer thread, identifies the prefix and final callback of a picture
-  bool _nano_picture_denoise = false;  // sampled once for all jobs of a picture
-  uint64_t _eq_watch = 0;  // equalizer thread: the batch in hand's watch
+  uint64_t _eq_watch = 0;
   Stamps _eq_ts{};    // equalizer thread: the batch in hand's
 
   // decode thread (and the helper it starts): picture streams from the equalizer, one per frame, or per strip of it
   struct HFrame {
     std::vector<uint8_t> cells;
     Stamps ts;
-    int row0, row1;  // the picture rows to decode of it
-    bool nano_540p90;
-    uint64_t picture_id;
     uint64_t watch;
-    bool denoise = false;
-
-    bool is_nano_prefix() const { return nano_540p90 && row1 < hdz::NANO90_ROWS; }
-    bool is_nano_preview() const { return nano_540p90 && row1 <= 2 * hdz::NANO90_PREVIEW_ROWS; }
+    const hdz::Mode *mode;  // (mode.h's own: they stay)
+    int row0, row1;  // the picture rows the cells are of: from row0's first
   };
   static constexpr size_t kDecodeQueue = 4;  // frames (in strips: as many rows)
   std::thread _hdecoder;
   std::mutex _hdqm;
   std::condition_variable _hdqcv;
   std::deque<HFrame> _hdq;
-  std::atomic<uint64_t> _nano_cancelled{0};  // last rejected candidate, ordered by picture ID
   std::vector<std::vector<uint8_t>> _hdpool;
   std::atomic<uint64_t> _decoded{0};
   std::atomic<int64_t> _last_frame_ms{-1};  // when the decoder last finished a frame; -1 before the first of a watch
@@ -446,7 +462,7 @@ private:
   std::atomic<bool> _fe_locked{false};  // front-end thread writes after every block: its lock, and the antenna
   std::atomic<float> _fe_reading{0};    // in use's signal over noise, dB
   hdz::FrontEnd::FrameFn _on_cells;  // used by the equalizer thread
-  std::atomic<uint64_t> _watch_id{0};  // DSP thread advances it, decoder uses it to discard old previews
+  std::atomic<uint64_t> _watch_id{0};
   double _rs_shift = 0;
   std::vector<int16_t> _hiq;    // the bank as int16 I, Q (LA value x 16, as .cs16 recordings)
   std::vector<int16_t> _hiq_b;  // antenna B's
@@ -465,6 +481,7 @@ private:
   double _cpu_b_t0 = 0;                // DSP thread: _b_cpu_s a second ago
   double _lv_power = 0, _lv_power_b = 0;  // sum of I^2 + Q^2 over the stretch so far, each antenna
   int _lv_banks = 0;
+  bool _lv_off = false;  // a bank of the stretch so far was not taken at the gain in use (its stamp)
   // scan
   std::vector<int16_t> _hcap;
   double _cap_shift = 0;

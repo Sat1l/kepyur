@@ -1,32 +1,50 @@
-// hdz_replay: run the native HDZero decoder over files on a PC.
+// hdz_replay: the HDZero decoder (dsp/hdz) over a recording on a PC. fpvDROID's version of kepyur's tool
+// (github.com/Auburn/fpvDROID native/tools/hdz_replay.cpp at 565a8b6: the VTX's modes, dsp/hdz/mode.h), here
+// kepyur: without the OSD drawn into the frames (--osd-font: fpvDROID's radio), with --bits back (the Python checks).
 //
-//   hdz_replay --coef-from-bits CELLS_FILE FRAME OUT_PREFIX   coefficients of one frame of a picture-stream dump
-//   hdz_replay REC.cs16 --bench [--offset HZ] [--avg N] [--chunk PAIRS]
-//       load the recording into memory, decode it three times, print the best speed and the time per stage
-//   ... --540p90                                          use Nano 90 framing for IQ replay
-//   hdz_replay --picture MODE CELLS_FILE                     one Nano 90 picture (720p60, 540p90 or 540p60) to stdout
-//   hdz_replay --from-bits CELLS_FILE [--frame N]             RGBX frames (960 x 720 x 4) of a dump to stdout
-//   hdz_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--frames | --bits OUT]
-//       decode a 40 MS/s recording, read and pushed in chunks of PAIRS (default 65536); prints the status and the
-//       speed (wall time of push against pairs / 40e6). --frames: RGBX frames to stdout (the text then goes to
-//       stderr); --bits: the front end alone, every frame's picture stream (STREAM bytes) to OUT
-//   ... --correct-dc-notch  compensate the Archer T3U Plus receiver response
-//   hdz_replay REC.cs16 --b REC-b.cs16 [--select] ...
-//       the second antenna's recording beside it: both decoded together. --select: one at a time instead
-//       (Diversity "Best": AntennaSelect in front of the one-antenna decoder, as the radio runs it, a decision
-//       per chunk of 4096 pairs); how often it changed antenna goes to stderr
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
+//   hdz_replay REC.cs16 [--offset HZ] [--start S] [--seconds S] [--snr DB] [--avg N] [--chunk PAIRS] [--osd] [--frames]
+//                       [--bits OUT] [--b REC_b.cs16 [--select]] [--band 27|17] [--hide LEVELS]
+//                       [--resampler float|half]
+//   hdz_replay REC.cs16 --bench [--offset HZ] [--start S] [--seconds S] [--avg N] [--chunk PAIRS] [--b REC_b.cs16]
+//                       [--hide LEVELS] [--hide-colour LEVELS] [--resampler float|half]
+//
+// --offset HZ: where the channel is from the recording's centre (an app recording's .json has it as shift_hz).
+// --band: the VTX's band, 27 (MS/s: every mode but one) or 17 (the narrow band's 540p60); by default the one the
+// recording's first 3.3 ms show (dsp/hdz/band.h), 27 if they show neither.
+// --snr DB: white noise added to each antenna, the recording's power (antenna A's first chunk, DC out) that many dB over
+// the noise inside the signal's 23 MHz (kepyur's, 66ecb98). The recording's own noise is still in it.
+// Prints the status at the end: frames, lock, carrier, clock, EVM, frames dropped, the VTX's mode as the decoder
+// learned it, and the speed (wall time of the decoding against the recording's length). Of a VTX whose status
+// packet names a mode the decoder does not take (1080p24 and the like: dsp/hdz/mode.h, undecoded_mode) the decoder
+// gives no frame from then on, and a line after the status counts those. --osd: the data link after it: packets, the
+// status packet's 15 bytes, the OSD screen as text ('#': a symbol of the goggles' font).
+// --frames: RGBX frames to stdout (the text then goes to stderr), each of its mode's size (960 x 720, 720 x 536,
+//   1440 x 1080):
+//   hdz_replay REC.cs16 --offset 2e6 --frames | ffplay -f rawvideo -pixel_format rgb0 -video_size 720x536 -framerate 90 -i -
+// While no frame comes (lock lost, VTX off) the last good one is repeated every frame period of input, so a clip
+// keeps real time; a recording whose VTX changes mode gives frames of each size.
+// --bits OUT: the front end alone, every frame's picture cells (its mode's stream() bytes) to OUT.
+// --b: the second antenna, both decoded together (Diversity Combine); --select: one at a time instead (Best:
+// AntennaSelect in front of the one-antenna decoder, as the radio runs it, a decision per chunk of 4096 pairs).
+// --bench: the recording loaded into memory and decoded three times; the best speed and the time per stage.
+// --hide LEVELS: blocks received badly are shown as they were before, as the app has them (dsp/hdz/blocks.h Hide): those
+// whose wrong bits are expected to change them by more than LEVELS (RMS; default 64, the app's); 0: every block shown.
+// --hide-colour LEVELS: the same limit for a colour block by itself (default 20, the app's).
+// --resampler: the resampler's arithmetic (dsp/hdz/resample.h); by default the machine's: half (16-bit floats) on a
+// phone, float elsewhere. half gives the same numbers on every machine, so a PC shows a phone's.
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <optional>
 #include <random>
 #include <string>
 #include <vector>
 
+#include "band.h"
 #include "blocks.h"
-#include "frontend.h"
 #include "hdz.h"
 #include "select.h"
 
@@ -37,88 +55,24 @@ namespace {
   std::exit(2);
 }
 
-// Frame `frame` of a picture-stream dump (STREAM bytes per frame), padded with 0 to the whole grid.
-std::vector<uint8_t> read_cells(const char *path, long frame) {
-  FILE *f = std::fopen(path, "rb");
-  if (!f) die("cannot open ", path);
-  std::vector<uint8_t> cells(size_t(hdz::ROWS) * hdz::UNITS * hdz::UNIT, 0);
-  if (std::fseek(f, long(frame * hdz::STREAM), SEEK_SET) != 0 || std::fread(cells.data(), 1, hdz::STREAM, f) != hdz::STREAM)
-    die("no such frame in ", path);
-  std::fclose(f);
-  return cells;
-}
-
-void write(const std::string &path, const std::vector<int32_t> &v) {
-  FILE *f = std::fopen(path.c_str(), "wb");
-  if (!f || std::fwrite(v.data(), sizeof(int32_t), v.size(), f) != v.size() || std::fclose(f) != 0) die("cannot write ", path.c_str());
-}
-
-int coef_from_bits(const char *cells_file, long frame, const std::string &prefix) {
-  const auto cells = read_cells(cells_file, frame);
-  std::vector<int32_t> lcoef(size_t(hdz::ROWS) * 2 * hdz::UNITS * 64), ccoef(lcoef.size());
-  uint8_t luma[2][88], chroma[2][36];
-  for (size_t u = 0; u < size_t(hdz::ROWS) * hdz::UNITS; u++) {  // units row by row; 2 luma blocks, Cb, Cr each
-    hdz::unit_bits(&cells[u * hdz::UNIT], luma, chroma);
-    for (int j = 0; j < 2; j++) {
-      hdz::luma_coefficients(luma[j], &lcoef[(2 * u + j) * 64]);
-      hdz::chroma_coefficients(chroma[j], &ccoef[(2 * u + j) * 64]);
-    }
-  }
-  write(prefix + ".lcoef", lcoef);
-  write(prefix + ".ccoef", ccoef);
-  return 0;
-}
-
-int from_bits(const char *cells_file, long only) {
-  FILE *f = std::fopen(cells_file, "rb");
-  if (!f) die("cannot open ", cells_file);
-  std::vector<uint8_t> cells(hdz::STREAM), rgbx(size_t(hdz::W) * hdz::H * 4);
-  if (only >= 0 && std::fseek(f, long(only * hdz::STREAM), SEEK_SET) != 0) die("no such frame in ", cells_file);
-  long n = 0;
-  while (std::fread(cells.data(), 1, hdz::STREAM, f) == hdz::STREAM) {
-    hdz::decode_frame(cells.data(), cells.size(), rgbx.data());
-    if (std::fwrite(rgbx.data(), 1, rgbx.size(), stdout) != rgbx.size()) die("cannot write frames");
-    n++;
-    if (only >= 0) break;
-  }
-  std::fclose(f);
-  if (n == 0) die("no such frame in ", cells_file);
-  return 0;
-}
-
-int picture(const std::string &mode, const char *path) {
-  const hdz::PictureLayout *layout;
-  if (mode == "720p60") layout = &hdz::NANO_720P60;
-  else if (mode == "540p90") layout = &hdz::NANO_540P90;
-  else if (mode == "540p60") layout = &hdz::NANO_540P60;
-  else die("expected 720p60, 540p90 or 540p60, got ", mode.c_str());
-
-  FILE *f = std::fopen(path, "rb");
-  if (!f) die("cannot open ", path);
-  std::vector<uint8_t> cells(layout->max_cells + 1), rgbx(size_t(layout->width) * layout->height * 4);
-  const size_t n = std::fread(cells.data(), 1, cells.size(), f);
-  if (std::ferror(f)) die("cannot read ", path);
-  std::fclose(f);
-  if (!n || n > layout->max_cells) die("expected one nonempty picture in ", path);
-  layout->decode(cells.data(), n, rgbx.data());
-  if (std::fwrite(rgbx.data(), 1, rgbx.size(), stdout) != rgbx.size()) die("cannot write frame");
-  return 0;
-}
-
 struct Args {
-  const char *rec = nullptr, *bits = nullptr, *b = nullptr;  // b: the second antenna's recording
-  double offset = -1.98e6, start = 0, seconds = 1e30, snr = 99;  // snr: dB of white noise to add (99: none)
+  const char *rec = nullptr, *b = nullptr, *bits = nullptr;  // b: the second antenna's recording; bits: --bits
+  double offset = -1.98e6, start = 0, seconds = 1e30;
+  std::optional<double> snr;  // --snr
   int avg = 8;
+  std::optional<hdz::Band> band;  // --band; none: as the recording shows
   size_t chunk = 65536;
-  bool frames = false, bench = false, osd = false, select = false, correct_dc_notch = false, nano_540p90 = false;
+  bool frames = false, bench = false, osd = false, select = false;
+  float hide = hdz::kHideLimit;  // --hide, levels (blocks.h Hide::limit); 0: none hidden
+  float hide_colour = hdz::kHideColour;  // --hide-colour, levels (Hide::colour)
 };
 
 void print_status(const hdz::Status &s, double speed, FILE *to) {
-  std::fprintf(to, "frames %llu locked %d carrier %.0f Hz clock %.1f ppm evm %.1f dB dropped %llu speed %.1f x real time\n",
-               (unsigned long long)s.frames, int(s.locked), s.carrier_hz, s.clock_ppm, s.evm_db, (unsigned long long)s.dropped, speed);
+  std::fprintf(to, "frames %llu locked %d carrier %.0f Hz clock %.1f ppm evm %.1f dB dropped %llu mode %s speed %.1f x "
+               "real time\n", (unsigned long long)s.frames, int(s.locked), s.carrier_hz, s.clock_ppm, s.evm_db,
+               (unsigned long long)s.dropped, s.mode->name, speed);
 }
 
-// The data link: packets, the status packet's bytes, the OSD as text ('#': a symbol of the goggles' font).
 void print_osd(const hdz::Osd &o, FILE *to) {
   std::fprintf(to, "link packets %llu bad %llu status", (unsigned long long)o.packets, (unsigned long long)o.bad);
   for (int i = 0; i < 15 && o.have_status; i++) std::fprintf(to, " %02x", o.status[i]);
@@ -130,69 +84,82 @@ void print_osd(const hdz::Osd &o, FILE *to) {
   }
 }
 
+// The band to decode in: --band's, or the one the recording's first kPairs (from --start) show (the wide if neither).
+hdz::Band band_of_recording(const Args &a) {
+  if (a.band) return *a.band;
+  FILE *f = std::fopen(a.rec, "rb");
+  if (!f) die("cannot open ", a.rec);
+  std::vector<int16_t> iq(2 * hdz::BandProbe::kPairs);
+  if (a.start > 0) std::fseek(f, long(a.start * 40e6) * 4, SEEK_SET);
+  const size_t got = std::fread(iq.data(), 4, hdz::BandProbe::kPairs, f);
+  std::fclose(f);
+  const auto at = [&](size_t i) { return std::complex<float>(iq[2 * i], iq[2 * i + 1]); };
+  const hdz::Band shown = hdz::band_shown(got, at).value_or(hdz::Band::Wide);
+  if (shown == hdz::Band::Narrow) std::fprintf(stderr, "hdz_replay: the narrow band (17 MS/s)\n");
+  return shown;
+}
+
 int replay(const Args &a) {
   FILE *in = std::fopen(a.rec, "rb");
   if (!in) die("cannot open ", a.rec);
-  if (a.start > 0 && std::fseek(in,long(a.start * 40e6) * 4, SEEK_SET) != 0) die("cannot seek in ", a.rec);
+  if (a.start > 0 && std::fseek(in, long(a.start * 40e6) * 4, SEEK_SET) != 0) die("cannot seek in ", a.rec);
   FILE *in_b = a.b ? std::fopen(a.b, "rb") : nullptr;
   if (a.b && !in_b) die("cannot open ", a.b);
   if (in_b && a.start > 0 && std::fseek(in_b, long(a.start * 40e6) * 4, SEEK_SET) != 0) die("cannot seek in ", a.b);
-  FILE *bits = a.bits ? std::fopen(a.bits, "wb") : nullptr;
-  if (a.bits && !bits) die("cannot write ", a.bits);
   if (a.select && !a.b) die("--select needs --b");
   const int ants = a.b && !a.select ? 2 : 1;
   hdz::AntennaSelect sel;
   uint64_t on_b = 0, chunks = 0;
-  hdz::FrontEnd fe(a.offset, a.avg, ants, a.correct_dc_notch, a.nano_540p90);  // --bits: the front end alone
-  hdz::Decoder dec({a.offset, a.avg, ants, a.correct_dc_notch, a.nano_540p90});
+  const hdz::Band band = band_of_recording(a);
+  hdz::Decoder dec({a.offset, a.avg, ants, band, a.hide, a.hide_colour});
   hdz::AntennaPrep prep;
-  std::vector<int16_t> buf(2 * a.chunk), buf_b(in_b ? 2 * a.chunk : 0);
-  std::vector<uint8_t> padded(a.nano_540p90 ? hdz::NANO90_CELLS : hdz::STREAM);
-  const auto on_cells = [&](const uint8_t *cells, size_t n, int, int) {
-    std::memcpy(padded.data(), cells, n);
-    std::memset(padded.data() + n, 0, padded.size() - n);
+  // kepyur: --bits OUT, the front end alone: every frame's picture cells (its mode's stream(), the rest 0) to OUT
+  hdz::FrontEnd fe(a.offset, a.avg, ants, band);
+  FILE *bits = a.bits ? std::fopen(a.bits, "wb") : nullptr;
+  if (a.bits && !bits) die("cannot write ", a.bits);
+  std::vector<uint8_t> padded;
+  const hdz::FrontEnd::FrameFn on_cells = [&](const uint8_t *cells, size_t n, const hdz::Mode &mode, int, int) {
+    padded.assign(mode.stream(), 0);
+    std::memcpy(padded.data(), cells, std::min(n, padded.size()));
     if (std::fwrite(padded.data(), 1, padded.size(), bits) != padded.size()) die("cannot write ", a.bits);
   };
-  // Repeat the last picture at the selected frame rate when the decoder loses lock.
-  const size_t frame_bytes = a.nano_540p90 ? size_t(hdz::NANO_540P90.width) * hdz::NANO_540P90.height * 4
-                                         : size_t(hdz::W) * hdz::H * 4;
-  const uint64_t fps = a.nano_540p90 ? 90 : 60;
-  std::vector<uint8_t> last(a.frames ? frame_bytes : 0);
-  bool have_last = false;
+  std::vector<int16_t> buf(2 * a.chunk), buf_b(in_b ? 2 * a.chunk : 0);
+  std::vector<uint8_t> last;  // the last frame written (repeated while none comes)
+  const hdz::Mode *last_mode = nullptr;
   uint64_t pairs = 0, last_at = 0, repeats = 0;
-  const auto out_frame = [&](const uint8_t *rgbx) {
-    if (std::fwrite(rgbx, 1, frame_bytes, stdout) != frame_bytes) die("cannot write frames");
+  const auto out_frame = [&](const uint8_t *rgbx, size_t bytes) {
+    if (std::fwrite(rgbx, 1, bytes, stdout) != bytes) die("cannot write frames");
   };
-  const auto on_frame = [&](const uint8_t *rgbx) {
+  double dmg_sum = 0;  // this second's frames' damaged shares (the apps' picture grade), and how many
+  uint64_t dmg_n = 0, dropped_at = 0, next_s = 40000000;
+  const hdz::Decoder::FrameFn on_frame = [&](const uint8_t *rgbx, const hdz::Mode &mode) {
+    dmg_sum += dec.damaged(), dmg_n++;
     if (!a.frames) return;
-    out_frame(rgbx);
-    std::memcpy(last.data(), rgbx, frame_bytes);
-    have_last = true, last_at = pairs, repeats = 0;
+    const size_t bytes = size_t(mode.w) * mode.h * 4;
+    last.assign(rgbx, rgbx + bytes);
+    out_frame(last.data(), bytes);
+    last_mode = &mode, last_at = pairs, repeats = 0;
   };
-  const hdz::FrontEnd::FrameFn cells_fn = on_cells;
-  const hdz::Decoder::FrameFn frame_fn = on_frame;
   uint64_t left = uint64_t(std::min(a.seconds * 40e6, 1e18));
   double wall = 0;
   size_t got;
-  // --snr: white noise on each antenna, the recording's power (antenna A's, DC out, by its first chunk) that many
-  // dB over the noise inside the signal's 23 MHz. The recording's own noise is still in it.
   std::mt19937 rng(1);
   std::normal_distribution<float> gauss(0.f, 1.f);
-  float noise_sd = -1;
+  float noise_sd = -1;  // --snr: per I and Q, from the first chunk
   const auto add_noise = [&](int16_t *x, size_t n) {
     if (noise_sd < 0) {
       double p = 0, mi = 0, mq = 0;
       for (size_t i = 0; i < n; i++) mi += x[2 * i], mq += x[2 * i + 1], p += double(x[2 * i]) * x[2 * i] + double(x[2 * i + 1]) * x[2 * i + 1];
-      p = p / n - (mi / n) * (mi / n) - (mq / n) * (mq / n);
-      noise_sd = float(std::sqrt(p / std::pow(10, a.snr / 10) * 40e6 / 23e6 / 2));
+      p = p / double(n) - (mi / double(n)) * (mi / double(n)) - (mq / double(n)) * (mq / double(n));
+      noise_sd = float(std::sqrt(p / std::pow(10, *a.snr / 10) * 40e6 / 23e6 / 2));
     }
     for (size_t i = 0; i < 2 * n; i++) x[i] = int16_t(std::lrint(std::clamp(x[i] + noise_sd * gauss(rng), -32768.f, 32767.f)));
   };
   while (left && (got = std::fread(buf.data(), 4, std::min<uint64_t>(left, a.chunk), in)) > 0) {
-    if (a.snr < 99) add_noise(buf.data(), got);
+    if (a.snr) add_noise(buf.data(), got);
     if (in_b) {
       const size_t got_b = std::fread(buf_b.data(), 4, got, in_b);
-      if (a.snr < 99) add_noise(buf_b.data(), got_b);
+      if (a.snr) add_noise(buf_b.data(), got_b);
       if (got_b < got) {
         std::fprintf(stderr, "hdz_replay: %s is shorter than %s: stopped after %.3f s\n", a.b, a.rec, double(pairs + got_b) / 40e6);
         left = got = got_b;  // this last piece, then stop
@@ -208,19 +175,31 @@ int replay(const Args &a) {
     }
     const int16_t *b = in_b && !a.select ? buf_b.data() : nullptr;
     const auto t0 = std::chrono::steady_clock::now();
-    if (bits) fe.push(buf.data(), got, cells_fn, b);
-    else dec.push(buf.data(), got, frame_fn, b);
+    if (bits) fe.push(buf.data(), got, on_cells, b);
+    else dec.push(buf.data(), got, on_frame, b);
     wall += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     left -= got, pairs += got;
+    if (!bits && a.hide > 0 && pairs >= next_s) {  // with a Hide: the picture grade's measure, once a second
+      const uint64_t dropped = dec.status().dropped;
+      std::fprintf(stderr, "t=%5.1fs damaged %.3f (frames %llu, dropped %llu)\n", double(pairs) / 40e6,
+                   dmg_n ? dmg_sum / double(dmg_n) : 0.0, (unsigned long long)dmg_n, (unsigned long long)(dropped - dropped_at));
+      dmg_sum = 0, dmg_n = 0, dropped_at = dropped, next_s += 40000000;
+    }
     // frame periods since the last real frame, less one for the frame that would have come next
-    while (a.frames && have_last && (pairs - last_at) * fps >= (repeats + 2) * uint64_t(40e6)) out_frame(last.data()), repeats++;
+    while (last_mode && (pairs - last_at) * last_mode->fps() >= double(repeats + 2) * 40e6)
+      out_frame(last.data(), last.size()), repeats++;
   }
   std::fclose(in);
   if (in_b) std::fclose(in_b);
-  if (bits && std::fclose(bits) != 0) die("cannot write ", a.bits);
   if (a.frames && std::fflush(stdout) != 0) die("cannot write frames");
-  print_status(bits ? fe.status() : dec.status(), wall > 0 ? double(pairs) / 40e6 / wall : 0, a.frames ? stderr : stdout);
-  if (a.osd) print_osd(bits ? fe.osd() : dec.osd(), a.frames ? stderr : stdout);
+  if (bits && std::fclose(bits) != 0) die("cannot write ", a.bits);
+  FILE *const to = a.frames ? stderr : stdout;
+  const hdz::Status st = bits ? fe.status() : dec.status();
+  print_status(st, wall > 0 ? double(pairs) / 40e6 / wall : 0, to);
+  if (const hdz::StatusMode *said = hdz::undecoded_mode(dec.osd()); said && st.held)
+    std::fprintf(to, "held %llu of the %llu frames: the VTX said it was in %s (status 0x%02x), which the decoder does "
+                 "not take\n", (unsigned long long)st.held, (unsigned long long)st.frames, said->name, said->code);
+  if (a.osd) print_osd(bits ? fe.osd() : dec.osd(), to);
   if (a.select)
     std::fprintf(stderr, "select: %llu switches, %.0f %% of the time on B\n", (unsigned long long)sel.switches(),
                  100.0 * double(on_b) / double(std::max<uint64_t>(chunks, 1)));
@@ -228,23 +207,22 @@ int replay(const Args &a) {
 }
 
 int bench(const Args &a) {
-  FILE *in = std::fopen(a.rec, "rb");
-  if (!in) die("cannot open ", a.rec);
-  const auto load = [&](FILE *f, const char *name) {  // the part --start / --seconds name
+  const auto load = [&](const char *name) {  // the part --start / --seconds name
+    FILE *f = std::fopen(name, "rb");
+    if (!f) die("cannot open ", name);
     std::vector<int16_t> iq;
     if (a.start > 0 && std::fseek(f, long(a.start * 40e6) * 4, SEEK_SET) != 0) die("cannot seek in ", name);
     const size_t most = size_t(std::min(a.seconds * 40e6, 1e18));
     int16_t buf[8192];
     size_t got;
-    while (iq.size() / 2 < most && (got = std::fread(buf, 4, std::min<size_t>(4096, most - iq.size() / 2), f)) > 0) iq.insert(iq.end(), buf, buf + 2 * got);
+    while (iq.size() / 2 < most && (got = std::fread(buf, 4, std::min<size_t>(4096, most - iq.size() / 2), f)) > 0)
+      iq.insert(iq.end(), buf, buf + 2 * got);
     std::fclose(f);
     return iq;
   };
-  std::vector<int16_t> iq = load(in, a.rec), iq_b;
+  std::vector<int16_t> iq = load(a.rec), iq_b;
   if (a.b) {
-    FILE *in_b = std::fopen(a.b, "rb");
-    if (!in_b) die("cannot open ", a.b);
-    iq_b = load(in_b, a.b);
+    iq_b = load(a.b);
     iq.resize(std::min(iq.size(), iq_b.size())), iq_b.resize(iq.size());
     hdz::AntennaPrep().process(iq_b.data(), iq.size() / 2);
   }
@@ -253,11 +231,12 @@ int bench(const Args &a) {
   hdz::Profile prof;
   hdz::Status st{};
   for (int run = 0; run < 3; run++) {
-    hdz::Decoder dec({a.offset, a.avg, a.b ? 2 : 1, a.correct_dc_notch, a.nano_540p90});
+    hdz::Decoder dec({a.offset, a.avg, a.b ? 2 : 1, band_of_recording(a), a.hide, a.hide_colour});
     uint64_t sink = 0;
-    const hdz::Decoder::FrameFn on_frame = [&](const uint8_t *rgbx) { sink += rgbx[0]; };
+    const hdz::Decoder::FrameFn on_frame = [&](const uint8_t *rgbx, const hdz::Mode &) { sink += rgbx[0]; };
     const auto t0 = std::chrono::steady_clock::now();
-    for (size_t at = 0; at < pairs; at += a.chunk) dec.push(&iq[2 * at], std::min(a.chunk, pairs - at), on_frame, a.b ? &iq_b[2 * at] : nullptr);
+    for (size_t at = 0; at < pairs; at += a.chunk)
+      dec.push(&iq[2 * at], std::min(a.chunk, pairs - at), on_frame, a.b ? &iq_b[2 * at] : nullptr);
     const double wall = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     if (wall < best) best = wall, prof = dec.profile(), st = dec.status();
   }
@@ -274,13 +253,6 @@ int bench(const Args &a) {
 }  // namespace
 
 int main(int argc, char **argv) {
-  if (argc >= 2 && !std::strcmp(argv[1], "--picture")) {
-    if (argc != 4) die("usage: hdz_replay --picture {720p60|540p90|540p60} CELLS_FILE");
-    return picture(argv[2], argv[3]);
-  }
-  if (argc == 5 && !std::strcmp(argv[1], "--coef-from-bits")) return coef_from_bits(argv[2], std::atol(argv[3]), argv[4]);
-  if ((argc == 3 || (argc == 5 && !std::strcmp(argv[3], "--frame"))) && !std::strcmp(argv[1], "--from-bits"))
-    return from_bits(argv[2], argc == 5 ? std::atol(argv[4]) : -1);
   if (argc >= 2 && argv[1][0] != '-') {
     Args a;
     a.rec = argv[1];
@@ -292,17 +264,30 @@ int main(int argc, char **argv) {
       else if (more && !std::strcmp(argv[i], "--seconds")) a.seconds = std::atof(argv[++i]);
       else if (more && !std::strcmp(argv[i], "--avg")) a.avg = std::atoi(argv[++i]);
       else if (more && !std::strcmp(argv[i], "--snr")) a.snr = std::atof(argv[++i]);
-      else if (more && !std::strcmp(argv[i], "--bits")) a.bits = argv[++i];
+      else if (more && !std::strcmp(argv[i], "--band")) {
+        const int msps = std::atoi(argv[++i]);
+        if (msps == hdz::msps(hdz::Band::Wide)) a.band = hdz::Band::Wide;
+        else if (msps == hdz::msps(hdz::Band::Narrow)) a.band = hdz::Band::Narrow;
+        else die("--band: 27 or 17, not ", argv[i]);
+      }
+      else if (more && !std::strcmp(argv[i], "--hide")) a.hide = float(std::max(0.0, std::atof(argv[++i])));
+      else if (more && !std::strcmp(argv[i], "--hide-colour")) a.hide_colour = float(std::max(0.0, std::atof(argv[++i])));
+      else if (more && !std::strcmp(argv[i], "--resampler")) {
+        const bool half = !std::strcmp(argv[++i], "half");
+        if (!half && std::strcmp(argv[i], "float")) die("--resampler: float or half, not ", argv[i]);
+        hdz::Resampler::set_default(half ? hdz::Resampler::Arithmetic::Half : hdz::Resampler::Arithmetic::Float);
+      }
       else if (more && !std::strcmp(argv[i], "--chunk")) a.chunk = size_t(std::max(1L, std::atol(argv[++i])));
-      else if (!std::strcmp(argv[i], "--540p90")) a.nano_540p90 = true;
+      else if (more && !std::strcmp(argv[i], "--bits")) a.bits = argv[++i];
       else if (!std::strcmp(argv[i], "--frames")) a.frames = true;
       else if (!std::strcmp(argv[i], "--bench")) a.bench = true;
-      else if (!std::strcmp(argv[i], "--correct-dc-notch")) a.correct_dc_notch = true;
       else if (!std::strcmp(argv[i], "--osd")) a.osd = true;
       else if (!std::strcmp(argv[i], "--select")) a.select = true, a.chunk = 4096;
       else die("unknown argument ", argv[i]);
     }
     return a.bench ? bench(a) : replay(a);
   }
-  die("usage: hdz_replay --picture MODE CELLS_FILE | --coef-from-bits CELLS_FILE FRAME OUT_PREFIX | --from-bits CELLS_FILE [--frame N] | REC.cs16 [--b REC-b.cs16 [--select]] [--offset HZ] [--start S] [--seconds S] [--snr DB] [--avg N] [--chunk PAIRS] [--correct-dc-notch] [--540p90] [--osd] [--frames | --bits OUT]");
+  die("usage: hdz_replay REC.cs16 [--b REC_b.cs16 [--select]] [--offset HZ] [--start S] [--seconds S] [--snr DB] [--avg N] "
+      "[--chunk PAIRS] [--osd] [--frames | --bits OUT] [--bench] [--band 27|17] [--hide LEVELS] "
+      "[--hide-colour LEVELS] [--resampler float|half]");
 }

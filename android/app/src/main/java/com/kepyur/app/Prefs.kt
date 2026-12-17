@@ -19,6 +19,10 @@ class Prefs(ctx: Context) {
     var strips: Boolean
         get() = p.getBoolean("strips", true)
         set(v) = p.edit().putBoolean("strips", v).apply()
+    /** Analog at 40 MS/s, the chip tuned beside the channel (off: 20 MS/s) */
+    var rate40: Boolean
+        get() = p.getBoolean("rate40", false)
+        set(v) = p.edit().putBoolean("rate40", v).apply()
     /** "combine" | "best": what a watch does with the adapter's two antennas */
     var diversity: String
         get() = diversityFrom(p.getString("diversity", null), if (p.contains("antennas2")) p.getBoolean("antennas2", true) else null)

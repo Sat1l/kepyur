@@ -68,6 +68,8 @@ open class MainActivity : Activity() {
     // views
     internal lateinit var root: FrameLayout
     private lateinit var videoFrame: AspectFrame
+    private lateinit var overlay: AspectFrame  // static and the pill, over the picture: the same shape
+    internal val pictureAspect get() = videoFrame.aspect  // 4:3, or 16:9 when an HDZero VTX says so
     private lateinit var pictureLayer: FrameLayout   // one layer so the channel panel can slide the picture and its overlays together
     private lateinit var readout: Readout
     private lateinit var stats: TextView
@@ -105,6 +107,7 @@ open class MainActivity : Activity() {
         Native.setComb(prefs.comb)  // the native Radio lives for the whole process
         Native.setStrips(prefs.strips)
         Native.setDiversity(diversityMode())
+        Native.setWatchRate(if (prefs.rate40) 1 else 2)
         Native.log("start, mode=$mode, ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE}")
         buildUi()
         val f = IntentFilter().apply {
@@ -138,6 +141,7 @@ open class MainActivity : Activity() {
      *  --ez front false|true              the picture through the compositor's queue, or the front buffer (default)
      *  --ez strips false|true             on the front buffer or a Quest layer: each field or frame whole, or in strips (until the
      *                                     setting, Video > Low latency, is next changed or the app restarted)
+     *  --ez undc false|true               analog: the adapter's DC filter undone (Blind spot repair), on by default
      *  (gain 999: each system's own way again, the default; < 0: the chip's AGC) */
     private fun debugExtras(i: Intent) {
         if (i.hasExtra("front")) {
@@ -148,6 +152,10 @@ open class MainActivity : Activity() {
         if (i.hasExtra("strips")) {
             Native.setStrips(i.getBooleanExtra("strips", true))
             Native.log("debug: strips ${i.getBooleanExtra("strips", true)}")
+        }
+        if (i.hasExtra("undc")) {
+            Native.setBlindSpotRepair(i.getBooleanExtra("undc", true))
+            Native.log("debug: blind spot repair ${i.getBooleanExtra("undc", true)}")
         }
         if (i.hasExtra("pin")) {
             Native.setPin(i.getIntExtra("pin", -1))
@@ -432,6 +440,7 @@ open class MainActivity : Activity() {
         watchingHz = if (m == "watch") s.optDouble("watch_hz") else watchingHz
         if (m == "watch") watchingKind = if (s.optString("watch_kind") == "hdzero") Native.HDZERO else Native.ANALOG
         pace(rs)
+        pictureAspect(rs, videoFrame.aspect).let { videoFrame.aspect = it; overlay.aspect = it }
         // HDZero's OSD (the screen is kept through a lost lock, so it is hidden then)
         osd.visibility = if (m == "watch" && watchingKind == Native.HDZERO && locked && !unplugged) View.VISIBLE else View.INVISIBLE
         // a changed channel (scan end, Stop, a pick) is a new tune: no "Signal lost" for it
@@ -449,7 +458,7 @@ open class MainActivity : Activity() {
         placeStats(rs)
         controls.setChannel(v.channel.substringBefore(" ·"))
         placeControls(letterboxDp)
-        stripes.show(v.left, v.right, v.pulse)
+        stripes.show(v.edge, v.pulse)
         staticView.running = v.showStatic
         // the usb test runs idle: the panel stays out of its way
         val sheet = if (testRunning) Sheet.NONE else sheetFor(state, m, flying)
@@ -476,7 +485,7 @@ open class MainActivity : Activity() {
         if (s != AppState.RUNNING) { controls.hide(); if (panelShown) showPanel(false) }   // no stale panel after a replug
         if (s == AppState.RUNNING || unplugged) card.hide() else {   // unplugged mid-flight: the video view's own warning, no card
             card.visibility = View.VISIBLE
-            staticView.running = false; stripes.show(Tone.NONE, Tone.NONE, false)   // nothing animates under the card
+            staticView.running = false; stripes.show(Tone.NONE, false)   // nothing animates under the card
         }
         val again = { c: Context -> primaryButton(c, "Try again", R.drawable.ic_refresh) { closeRadio(); state = AppState.NO_ADAPTER; connect() } }
         when (s) {
@@ -525,8 +534,8 @@ open class MainActivity : Activity() {
         osd = OsdView(this, videoFrame)
         osd.visibility = View.INVISIBLE
         pictureLayer.addView(osd, FrameLayout.LayoutParams(-1, -1))
-        // static and the pill live over the 4:3 picture only
-        val overlay = AspectFrame(this, 4f / 3f)
+        // static and the pill live over the picture only
+        overlay = AspectFrame(this, 4f / 3f)
         staticView = StaticView(this)
         chrome = VideoChrome(this)
         overlay.addView(staticView, FrameLayout.LayoutParams(-1, -1))
@@ -643,10 +652,11 @@ open class MainActivity : Activity() {
             "comb" -> { Native.setComb(prefs.comb); Native.log("settings: comb ${prefs.comb}") }
             "diversity" -> { Native.setDiversity(diversityMode()); Native.log("settings: diversity ${prefs.diversity}") }
             "strips" -> { Native.setStrips(prefs.strips); Native.log("settings: strips ${prefs.strips}") }  // (from the next field or frame)
+            "rate40" -> { Native.setWatchRate(if (prefs.rate40) 1 else 2); Native.log("settings: analog at 40 MS/s ${prefs.rate40}") }
         }
         // the decoder is rebuilt by a new watch; the readout follows prefs on the next poll
         // (watchingHz outlives the watch: only a watch in the last status is rebuilt)
-        if ((key == "comb" || key == "diversity") && lastRs?.watch != null && state == AppState.RUNNING) watch(watchingHz, watchingKind)
+        if ((key == "comb" || key == "diversity" || (key == "rate40" && watchingKind == Native.ANALOG)) && lastRs?.watch != null && state == AppState.RUNNING) watch(watchingHz, watchingKind)
     }
 
     /** Settings' Back. */
@@ -736,7 +746,9 @@ data class CardSpec(val icon: Int, val tone: Tone, val ring: Boolean, val title:
                     val buttons: List<(Context) -> android.widget.Button>)
 
 /** Keeps its child at a fixed aspect ratio, as large as fits. */
-class AspectFrame(ctx: Context, private val aspect: Float) : FrameLayout(ctx) {
+class AspectFrame(ctx: Context, aspect: Float) : FrameLayout(ctx) {
+    var aspect = aspect
+        set(v) { if (v != field) { field = v; requestLayout() } }
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val h = MeasureSpec.getSize(heightMeasureSpec)

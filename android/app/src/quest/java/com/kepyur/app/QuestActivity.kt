@@ -32,6 +32,7 @@ class QuestActivity : MainActivity() {
     private var display: VirtualDisplay? = null
     private var presentation: Presentation? = null
     private var fps = -1
+    private var wide = false  // the picture is 16:9 (pictureAspect)
 
     // The overlay display is 1920 x 1080 at 240 dpi: the views are made at its density (160 dp letterboxes).
     override fun attachBaseContext(base: Context) {
@@ -72,7 +73,8 @@ class QuestActivity : MainActivity() {
 
     override fun rendered(rs: RadioStatus) {
         val f = videoFps(rs)
-        if (f != fps) { fps = f; QuestXr.followVideo(f) }
+        val w = pictureAspect > 1.5f
+        if (f != fps || w != wide) { fps = f; wide = w; QuestXr.followVideo(f, w) }
     }
 
     internal fun xrView() = QuestXr.setView(prefs.passthrough, prefs.pictureDeg.toFloat(), prefs.distanceCm / 100f)

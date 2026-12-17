@@ -13,10 +13,12 @@
 #include <utility>
 #include <vector>
 
+#include "biquad.h"
 #include "decoder_tests.h"
 #include "deinterlace.h"
 #include "field_rhythm.h"
 #include "log.h"
+#include "picture_filters.h"
 #include "rings.h"
 #include "sync_levels.h"
 #include "video.h"
@@ -730,6 +732,72 @@ static void a_third_of_the_burst_keeps_the_colour() {
 // (fpvDROID's the_comb_comes_and_goes_while_decoding is not here: kepyur's decoder takes the comb filter as it is
 // made, the Radio at the next watch, so that its filters can run a piece ahead of the pulse tracking.)
 
+// With the comb filter the sync path's low-pass goes four samples a step (FourAhead): the same filter in another
+// order of arithmetic. Its outputs are the section's own, a sample at a time, to 5 millionths of a MHz at the
+// decoder's 20 MS/s (22 at 40 MS/s, where the section's state is larger against what it gives; the levels it is
+// read against are half a MHz and more apart), with a state the section's own steps go on from; and through
+// PictureFilters the sync path's low-pass is the same to the last bit however the samples are cut into pieces where
+// a four ends, and as near as that cut anywhere. (fpvDROID's; kepyur: its PictureFilters gives the low-pass alone,
+// the median is video.cpp's.)
+static void the_sync_path_four_samples_a_step() {
+  // discriminator output as the sync path has it: a level, a pulse every so often, noise as large as both (MHz)
+  std::vector<float> d(200000);
+  unsigned seed = 12345;
+  for (size_t i = 0; i < d.size(); i++) {
+    seed = seed * 1664525u + 1013904223u;
+    d[i] = (i % 1271 < 94 ? -3.3f : -1.2f) + 5.f * (static_cast<float>(seed >> 8) / 16777216.f - 0.5f);
+  }
+  constexpr float kNear = 2e-5f, kNearAnyRate = 1e-4f;
+  for (const double fs : {10e6, 20e6, 40e6}) {
+    Biquad one, four;
+    one.design(1.0e6, fs);
+    four = one;
+    FourAhead ahead;
+    ahead.design(one);
+    std::vector<float> y1(d.size()), y4(d.size());
+    for (size_t i = 0; i < d.size(); i++) y1[i] = one.run(d[i]);
+    // (in pieces of every length from 1 to 511: the samples before a piece's first four and behind its last go
+    // through the section's own steps)
+    for (size_t at = 0, piece = 1; at < d.size(); at += piece, piece = piece % 511 + 1) {
+      const size_t n = std::min(piece, d.size() - at);
+      ahead.run(four, d.data() + at, n, y4.data() + at, at);
+    }
+    float worst = 0;
+    for (size_t i = 0; i < d.size(); i++) worst = std::max(worst, std::fabs(y1[i] - y4[i]));
+    const bool ok = worst < (fs == 20e6 ? kNear : kNearAnyRate);
+    CHECK(ok);
+    if (shown(ok))
+      std::fprintf(stderr, "  %.0f MS/s: four samples a step, %.2g MHz from one at a time at most\n", fs / 1e6,
+                   worst);
+  }
+  // through the filters, raw: in pieces of 512, of 300 (a four ends where each does) and of 301
+  const auto sync_of = [&](size_t piece) {
+    PictureFilters f(20e6, true);
+    SampleRings R;
+    std::vector<float> m(d.size());
+    for (size_t at = 0; at < d.size(); at += piece) {
+      const size_t n = std::min(piece, d.size() - at);
+      f.run(R, d.data() + at, n, m.data() + at, true);
+    }
+    return m;
+  };
+  const std::vector<float> m512 = sync_of(512), m300 = sync_of(300), m301 = sync_of(301);
+  CHECK(m512 == m300);
+  Biquad lp;
+  lp.design(1.0e6, 20e6);
+  float worst = 0, worst301 = 0;
+  for (size_t i = 0; i < d.size(); i++) {
+    const float y = lp.run(d[i]);
+    worst = std::max(worst, std::fabs(m512[i] - y));
+    worst301 = std::max(worst301, std::fabs(m301[i] - y));
+  }
+  const bool ok = worst < kNear && worst301 < kNear;
+  CHECK(ok);
+  if (shown(ok))
+    std::fprintf(stderr, "  the sync path with the comb filter: %.2g MHz from a sample at a time at most (pieces of "
+                 "301: %.2g)\n", worst, worst301);
+}
+
 int main() {
   if (std::getenv("KP_TEST_DEBUG")) set_log_debug(true);
   locks_on_a_clean_signal();
@@ -751,6 +819,7 @@ int main() {
   stripes_at_the_subcarrier_stay_brightness();
   flat_colours_come_out_as_sent();
   a_third_of_the_burst_keeps_the_colour();
+  the_sync_path_four_samples_a_step();
   std::printf("%d checks, %d failed\n", g_checks, g_failed);
   return g_failed ? 1 : 0;
 }

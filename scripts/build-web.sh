@@ -20,7 +20,7 @@ EM_PKG_CONFIG_PATH=$OUT/prefix/lib/pkgconfig PKG_CONFIG_PATH_x86_64_unknown_linu
   -DMIPS_AS="$(tool as)" -DMIPS_LD="$(tool ld)" -DMIPS_OBJCOPY="$(tool objcopy)" >/dev/null
 cmake --build "$OUT/wasm" --target kepyur
 
-# the page (web/app, Svelte) into $OUT/site; the radio (worker.js, kepyur.js, kepyur.wasm) under r/BUILD/: a URL per
+# the page (web/app, Svelte) into $OUT/site; the radio (worker.js, wsdr_bulkin.js, kepyur.js, kepyur.wasm) under r/BUILD/: a URL per
 # build, so a cache or CDN can never pair one build's kepyur.js with another's wasm
 export KEPYUR_BUILD=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo dev)
 BUILD=$KEPYUR_BUILD
@@ -28,7 +28,7 @@ npm ci --prefix "$ROOT/web/app" --no-audit --no-fund
 npm run build --prefix "$ROOT/web/app"
 mkdir -p "$OUT/site/r/$BUILD"
 mv "$OUT/site/worker.js" "$OUT/site/r/$BUILD/"
-cp "$OUT/wasm/kepyur.js" "$OUT/wasm/kepyur.wasm" "$OUT/site/r/$BUILD/"
+cp "$OUT/wasm/kepyur.js" "$OUT/wasm/kepyur.wasm" "$ROOT/third_party/wifi-sdr/web/site/wsdr_bulkin.js" "$OUT/site/r/$BUILD/"
 echo "export const BUILD = '$BUILD';" >"$OUT/site/build.js"
 # the service worker: its cache is named by the build (and a new sw.js per deploy is how browsers find the update);
 # it caches every file of the site for offline use

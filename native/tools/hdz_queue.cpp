@@ -18,7 +18,6 @@ int main(int argc, char **argv) {
   if (!f || (argc > 4 && !fb)) return 1;
   std::vector<int16_t> bank(2 * B), bank_b(2 * B);
   hdz::Resampler rs(off), rs_b(off);
-  if (fb) rs.remove_dc(), rs_b.remove_dc();
   hdz::AntennaPrep prep;
   hdz::FrontEnd fe(off, 8, fb ? 2 : 1);
   struct Block {
@@ -27,7 +26,7 @@ int main(int argc, char **argv) {
   std::deque<Block> q;
   std::vector<hdz::EqIn> out;
   std::vector<std::vector<hdz::EqIn>> spare;
-  const hdz::FrontEnd::FrameFn none = [](const uint8_t *, size_t, int, int) {};
+  const hdz::FrontEnd::FrameFn none = [](const uint8_t *, size_t, const hdz::Mode &, int, int) {};
   double now = 0, busy = 0, slow_ms = 0, worst = 0, eq_busy = 0;
   size_t next = 0, drops = 0, depth = 0, done = 0, slow = 0;
   bool eof = false;

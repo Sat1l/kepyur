@@ -24,6 +24,7 @@ quest::XrScreen* g_screen = nullptr;       // while the XR thread runs it
 bool g_view_pt = false;
 float g_view_deg = 40, g_view_m = 1;
 int g_fps = 0;
+bool g_wide = false;
 
 void call(JNIEnv* env, const char* name, const char* sig, jobject a = nullptr, jobject b = nullptr) {
     jclass c = env->GetObjectClass(g_activity);
@@ -42,7 +43,7 @@ void run() {
             {
                 std::lock_guard<std::mutex> l(g_m);
                 screen.set_view(g_view_pt, g_view_deg, g_view_m);
-                screen.follow_video(g_fps);
+                screen.follow_video(g_fps, g_wide);
                 g_passthrough = screen.passthrough_available();
                 g_screen = &screen;
             }
@@ -89,10 +90,11 @@ JNIEXPORT void JNICALL Java_com_kepyur_app_QuestXr_setView(JNIEnv*, jclass, jboo
     if (g_screen) g_screen->set_view(passthrough, deg, m);
 }
 
-JNIEXPORT void JNICALL Java_com_kepyur_app_QuestXr_followVideo(JNIEnv*, jclass, jint fps) {
+JNIEXPORT void JNICALL Java_com_kepyur_app_QuestXr_followVideo(JNIEnv*, jclass, jint fps, jboolean wide) {
     std::lock_guard<std::mutex> l(g_m);
     g_fps = fps;
-    if (g_screen) g_screen->follow_video(fps);
+    g_wide = wide;
+    if (g_screen) g_screen->follow_video(fps, wide);
 }
 
 JNIEXPORT jboolean JNICALL Java_com_kepyur_app_QuestXr_passthroughAvailable(JNIEnv*, jclass) { return g_passthrough; }

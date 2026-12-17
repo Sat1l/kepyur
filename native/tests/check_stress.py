@@ -20,7 +20,8 @@ import numpy as np
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SPIKE = os.environ.get("KEPYUR_HDZ_SPIKE") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "kepyur-hd", "spike")
-STREAM = 334180
+STREAM = 334180  # the cells the reference has: 89 rows and 50 units of the 90th
+WHOLE = 334800   # a 720p60 frame of the tool's --bits: 90 whole rows
 REF_FRAMES = 102
 
 
@@ -30,7 +31,7 @@ def run(tool, path):
         r = subprocess.run([tool, path, "--bits", out], check=True, capture_output=True, text=True)
         status = r.stdout.strip()
         num = {k: float(v) for k, v in re.findall(r"(frames|locked|carrier|clock|dropped) (-?[\d.]+)", status)}
-        return np.fromfile(out, np.uint8).reshape(-1, STREAM), status, num
+        return np.fromfile(out, np.uint8).reshape(-1, WHOLE)[:, :STREAM], status, num
 
 
 def worst_match(frames, base, mask):

@@ -20,7 +20,7 @@ data class AntennaRow(val letter: String, val text: String, val fraction: Float,
                       val active: Boolean = false)  // Diversity "Best": this antenna is the one receiving
 data class Pill(val title: String, val detail: String, val tone: Tone)
 data class VideoState(val channel: String, val antennas: List<AntennaRow>, val fps: String, val fpsTone: Tone,
-                      val lat: String, val latTone: Tone, val left: Tone, val right: Tone, val pulse: Boolean,
+                      val lat: String, val latTone: Tone, val edge: Tone, val pulse: Boolean,  // edge: all four sides
                       val pill: Pill?, val showStatic: Boolean, val stutterMs: Long,  // stutterMs 0 = none
                       val temp: String? = null, val tempTone: Tone = Tone.TEXT)     // temp null = no row
 
@@ -66,21 +66,21 @@ class SignalTracker {
             }.copy(active = s.antActive == i)
         }
 
-        var left = Tone.NONE; var right = Tone.NONE
-        fun both(t: Tone) { left = maxOf(left, t); right = maxOf(right, t) }
+        var edge = Tone.NONE   // all four edges: the picture, not the antennas (their rows say those)
+        fun both(t: Tone) { edge = maxOf(edge, t) }
         var fpsTone = Tone.MUTED; var latTone = Tone.MUTED; var stutter = 0L
         if (locked) {
             w!!
             fpsTone = Tone.TEXT; latTone = Tone.TEXT
-            if (antennas.getOrNull(0)?.tone == Tone.CAUTION) left = Tone.CAUTION
-            if (antennas.getOrNull(1)?.tone == Tone.CAUTION) right = Tone.CAUTION
+            if (w.poor) both(Tone.CAUTION)   // the decoder calls the picture hard to fly on
             if (w.latencyMs > 0) {  // 0: not measured yet
                 if (w.latencyMs > minLat + LAT_RISE_MS) latTone = Tone.CAUTION
                 minLat = min(minLat, w.latencyMs)
             }
-            if (w.fps < FPS_DROP * maxFps || w.dropped > lastDropped) fpsTone = Tone.CAUTION
+            val fpsDrop = w.fps < FPS_DROP * maxFps
+            if (fpsDrop || w.dropped > lastDropped) fpsTone = Tone.CAUTION   // a dropped frame alone: the readout, not the edges
             maxFps = max(maxFps, w.fps); lastDropped = w.dropped
-            if (fpsTone == Tone.CAUTION || latTone == Tone.CAUTION) both(Tone.CAUTION)
+            if (fpsDrop || latTone == Tone.CAUTION) both(Tone.CAUTION)
             if (nowMs < backUntil) both(Tone.ACCENT)
             // a held HDZero frame: the readout says so, the edges stay calm
             if (w.kind == Native.HDZERO) s.frameAgeMs?.takeIf { it > STUTTER_MS }?.let { stutter = it; fpsTone = Tone.CAUTION }
@@ -97,6 +97,8 @@ class SignalTracker {
             s.mode == "scan" -> Pill("Scanning…", "step ${s.scanStep} of ${s.scanSteps}", Tone.TEXT)
             usbBad -> Pill("USB link unstable", "", Tone.CRITICAL)
             tuning -> Pill("Tuning", ch, Tone.TEXT)
+            // HDZero in a mode the decoder does not take: no picture will come until the pilot changes it
+            s.undecoded != null && waiting -> Pill("Can't show ${s.undecoded}", "set the VTX to 720p60, 540p90 or 1080p30", Tone.CAUTION)
             searching -> Pill("Searching", ch, Tone.CAUTION)
             lost -> Pill("Signal lost", "picture returns by itself", Tone.CRITICAL)
             s.mode == "idle" && s.pilots.isEmpty() -> Pill("No signal", "", Tone.TEXT)
@@ -106,7 +108,7 @@ class SignalTracker {
             if (locked) "%.1f".format(Locale.US, w!!.fps) else "—", fpsTone,
             if (locked) "%.0f ms".format(Locale.US, w!!.latencyMs) else "—", latTone,
             // static only until this channel's first picture: after a loss the last frame stays (where it went down)
-            left, right, left == Tone.CRITICAL || right == Tone.CRITICAL, pill, !locked && !lockedSinceTune, stutter,
+            edge, edge == Tone.CRITICAL, pill, !locked && !lockedSinceTune, stutter,
             s.vtxTemp?.takeIf { locked && w!!.kind == Native.HDZERO }?.let { "$it/8" },
             if (s.vtxHot) Tone.CRITICAL else if ((s.vtxTemp ?: 0) >= VTX_HOT_LEVEL) Tone.CAUTION else Tone.TEXT)
     }

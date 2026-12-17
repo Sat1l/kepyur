@@ -16,8 +16,8 @@ test('nearest_channel_within_4mhz', () => {
 });
 
 test('hdzero_channels', () => {
-  for (const n of ['R1', 'R8', 'F2', 'F4']) expect(hdzeroUses(n), n).toBe(true);
-  for (const n of ['F1', 'E1', 'A8']) expect(hdzeroUses(n), n).toBe(false);
+  for (const n of ['R1', 'R8', 'F2', 'F4', 'L1', 'L3', 'L8', 'E1', 'F1']) expect(hdzeroUses(n), n).toBe(true);
+  for (const n of ['A1', 'A8', 'B2', 'E2', 'F3', 'L9', 'R0']) expect(hdzeroUses(n), n).toBe(false);
 });
 
 test('recent_dedupes_and_caps', () => {

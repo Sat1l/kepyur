@@ -10,6 +10,8 @@ REC = os.path.join(os.environ.get('KEPYUR_HDZ_SPIKE') or os.path.join(ROOT, '..'
 AREC = os.environ.get('KEPYUR_REC') or os.path.join(ROOT, 'rec')
 FRAME = 960 * 720 * 4
 LINES = []  # every status line of the last run
+WRITTEN = {}  # the last run's pictures written, by size ('960x720': n)
+ALIVE = True
 
 
 def run(sim, rec, args, seconds, **more_env):
@@ -28,10 +30,14 @@ def run(sim, rec, args, seconds, **more_env):
                 t_last = time.time()
                 if t_first is None:
                     t_first = t_last
+    global ALIVE
+    ALIVE = p.poll() is None  # still running: it did not crash
     p.terminate()
     rest, err = p.communicate(timeout=10)
     out += rest or b''
     lines = [l for l in err.decode(errors='replace').splitlines() if l.startswith('{')]
+    WRITTEN.clear()  # --frames: "pictures WxH N", said at the end
+    WRITTEN.update((l.split()[1], int(l.split()[2])) for l in err.decode(errors='replace').splitlines() if l.startswith('pictures '))
     LINES[:] = [json.loads(l) for l in lines]
     if not lines:
         sys.exit('FAIL %s %s: no status line\n%s' % (rec, args, err.decode(errors='replace')[-2000:]))
@@ -56,6 +62,11 @@ def hdzero(sim):
     st, _, _ = run(sim, 'r1-g12.cs16', ['--scan', 'hdz'], 12)
     check([(c['kind'], c['name']) for c in st['pilots']] == [('hdzero', 'R1')], 'r1-g12 HDZero scan lists R1 only', st)
     check(st['mode'] == 'watch' and st['watch_hz'] == 5658e6 and st['watch_kind'] == 'hdzero', 'and watches it', st)
+    check(st.get('hdz_auto') is True and st.get('hdz_format') == '720p60' and st['link']['format_code'] == 0x99,
+          'VTX code 0x99: 720p60', st)
+    check(st.get('hdz_decoded') is True and st.get('hdz_band') == 27 and st.get('aspect') == '4:3',
+          'a mode the decoder takes, the wide band, shown at 4:3 (the status packet\'s byte): %s %s %s'
+          % (st.get('hdz_decoded'), st.get('hdz_band'), st.get('aspect')), st)
     v = st['video']
     check(v['locked'] and v['fps'] >= 50, 'locked, %.0f fps' % v['fps'], st)
     check(st.get('fe_dropped') == 0 and st.get('eq_dropped') == 0 and st['decode_dropped'] == 0 and st['dropped'] == 0,
@@ -65,7 +76,7 @@ def hdzero(sim):
     # what the UI reads without knowing the system, and the latency behind it
     w, lat = st['watch'], st['latency']
     check(w['kind'] == 'hdzero' and w['name'] == 'R1' and w['locked'] and w['fps'] >= 50 and 1 <= w['bars'] <= 4
-          and w['usb'] == 'ok' and w['dropped'] == 0 and 0 < w['load'] < 1,
+          and w['usb'] == 'ok' and w['dropped'] == 0 and 0 < w['load'] < 1 and w.get('picture') == 'ok',
           'watch block: %s' % json.dumps(w), st)
     stages = sum(v for k, v in lat.items() if k != 'total')
     # frame: half the 409 symbols a frame's picture takes (the 17 before them are its header) and the equalizer's 15
@@ -74,9 +85,10 @@ def hdzero(sim):
           'latency %.1f ms = %s' % (lat['total'], ' + '.join('%s %.1f' % kv for kv in lat.items() if kv[0] != 'total')), st)
     check(len(st.get('ant_snr_db', [])) == 1 and 5 < st['ant_snr_db'][0] < 60, 'one antenna: signal %s dB' % st.get('ant_snr_db'), st)
 
-    st, _, _ = run(sim, 'r1-g12.cs16', ['--scan', 'both', '--stop-after', '1.5'], 6)
+    # (HDZero's 20 steps take 3.6 s here: the simulated adapter retunes slower than a real one)
+    st, _, _ = run(sim, 'r1-g12.cs16', ['--scan', 'both', '--stop-after', '4.5'], 9)
     check(st['mode'] == 'watch' and st['watch_kind'] == 'hdzero' and st['watch_hz'] == 5658e6 and 'scan_step' not in st,
-          'scan stopped after 1.5 s (HDZero steps done): watches R1', st)
+          'scan stopped after 4.5 s (HDZero steps done): watches R1', st)
     st, _, _ = run(sim, 'off-r1.cs16', ['--scan', 'hdz', '--stop-after', '0.2'], 4)
     check(st['mode'] == 'idle' and not st['pilots'], 'scan stopped with nothing found: idle', st)
     st, _, _ = run(sim, 'off-r1.cs16', ['--scan', 'hdz'], 6)
@@ -173,7 +185,9 @@ def hdzero(sim):
         check(len(st.get('ant_snr_db', [])) == 2 and st['ant_snr_db'][1] > st['ant_snr_db'][0] and st.get('resample_b') == 0,
               'best: signal %s dB, B the stronger, B\'s resampler idle' % st.get('ant_snr_db'), st)
         st, _, _ = run(sim, two + '.cs16', ['--watch', '5695', '--kind', 'hdz', '--antennas', '1'], 8, KP_SIM_CENTRE='5695e6')
-        check(st.get('antennas') == 1 and st['video']['frames'] < 60,
+        # (antenna A alone: since fpvDROID d3dee77 the adapter's offset, which sat in R2's empty centre, is taken out
+        # with one antenna too, and A alone decodes this take; it got under 60 frames before)
+        check(st.get('antennas') == 1 and st['video']['frames'] >= 300,
               'the same with one antenna: %d frames' % st['video']['frames'], st)
         check(len(st.get('ant_snr_db', [])) == 1, 'one antenna: signal %s dB' % st.get('ant_snr_db'), st)
     else:
@@ -198,7 +212,8 @@ def analog(sim):
           '%s analog scan lists R4 only (%s)' % (name, p and p[0]['std']), st)
     w, v = st.get('watch', {}), st['video']
     check(st['mode'] == 'watch' and st['watch_kind'] == 'analog' and v['locked'] and v['fps'] >= 45
-          and w.get('kind') == 'analog' and w.get('locked') and 1 <= w.get('bars', 0) <= 4 and w.get('latency_ms', 0) > 5,
+          and w.get('kind') == 'analog' and w.get('locked') and 1 <= w.get('bars', 0) <= 4 and w.get('latency_ms', 0) > 5
+          and w.get('picture') == 'ok',
           'and watches it: locked, %.0f fps, watch block %s' % (v['fps'], json.dumps(w)), st)
     st, _, _ = run(sim, '', ['--scan', 'hdz'], 6, **env)
     check(st['pilots'] == [] and st['mode'] == 'idle', '%s HDZero scan: an analog carrier is not HDZero' % name, st)
@@ -220,13 +235,57 @@ def analog(sim):
     before = [s for s in LINES if s.get('watch', {}).get('mhz') != 5880]
     after = [s for s in LINES if s.get('watch', {}).get('mhz') == 5880]
     check(before and before[-1]['watch']['locked'] and after and not after[0]['watch']['locked']
-          and not after[0]['video']['locked'] and after[0]['watch']['fps'] == 0,
+          and not after[0]['video']['locked'] and after[0]['watch']['fps'] == 0 and after[0]['watch'].get('picture') == 'ok',
           'retune from R4 to 5880 MHz: locked before, first status after not locked', after[0] if after else st)
+
+
+def made_up(sim, what):
+    """A recording of a made-up VTX (kp_hdz_tests --write), in the build directory, made again when that tool is newer."""
+    tool = os.path.join(os.path.dirname(sim), 'kp_hdz_tests')
+    rec = os.path.join(os.path.dirname(sim), 'vtx-%s.cs16' % what)
+    if not os.path.exists(rec) or os.path.getmtime(rec) < os.path.getmtime(tool):
+        subprocess.run([tool, '--write', rec + '.part', what], check=True)
+        os.replace(rec + '.part', rec)
+    return rec
+
+
+def modes(sim):
+    """The radio on made-up VTXs in the modes no recording has (R1; kp_sim plays each recording over and over)."""
+    sim = os.path.abspath(sim)
+    # A VTX that changes mode during a watch (1 s of 720p60, 2 s of 1080p30): the picture changes size with it, both
+    # ways, each mode's pictures at about its rate, and the bytes written are those pictures'
+    rec = made_up(sim, 'modes')
+    for extra in ([], ['--strips']):
+        st, out, _ = run(sim, rec, ['--watch', '5658', '--kind', 'hdz', '--frames'] + extra, 6.6)
+        seen = [(l.get('hdz_format'), l.get('aspect')) for l in LINES if l.get('video', {}).get('fps', 0) > 0]
+        n720, n1080 = WRITTEN.get('960x720', 0), WRITTEN.get('1440x1080', 0)
+        check(ALIVE and ('720p60', '4:3') in seen and ('1080p30', '16:9') in seen
+              and set(WRITTEN) == {'960x720', '1440x1080'} and 60 <= n720 <= 140 and 60 <= n1080 <= 140
+              and len(out) == 4 * (960 * 720 * n720 + 1440 * 1080 * n1080)
+              and st.get('hdz_decoded') is True and st['restarts'] == 0 and st['decode_dropped'] == 0,
+              'a VTX that changes mode%s: %d pictures of 960 x 720 and %d of 1440 x 1080, status %s'
+              % (' (strips)' if extra else '', n720, n1080, sorted(set(seen))), st)
+    # A VTX that says a mode the decoder does not take: no picture, and the status names the mode
+    st, out, _ = run(sim, made_up(sim, 'undecoded'), ['--watch', '5658', '--kind', 'hdz', '--frames'], 5)
+    check(ALIVE and st.get('hdz_format') == '1080p24' and st.get('hdz_decoded') is False and not st['watch']['locked']
+          and len(out) <= 2 * FRAME,
+          'a VTX that says 1080p24: named, not decoded, not locked, %d pictures' % (len(out) // FRAME), st)
+    # The Nano 90's 540p60 (the narrow band): the scan finds it at its second try of R1, and the watch, which starts
+    # in the wide band, goes to the narrow one
+    st, out, _ = run(sim, made_up(sim, 'narrow'), ['--scan', 'hdz', '--frames'], 10)
+    p = st['pilots']
+    check(ALIVE and len(p) == 1 and p[0]['name'] == 'R1' and st['mode'] == 'watch' and st['watch']['locked']
+          and st.get('hdz_band') == 17 and st.get('hdz_format') == '540p60' and st.get('aspect') == '4:3'
+          and set(WRITTEN) == {'720x536'} and WRITTEN['720x536'] >= 120 and len(out) == 4 * 720 * 536 * WRITTEN['720x536'],
+          '540p60: the scan lists R1 alone, the watch is in the narrow band, %s pictures of 720 x 536, %.0f fps'
+          % (WRITTEN.get('720x536'), st['video']['fps']), st)
 
 
 def main():
     sim = sys.argv[1]
-    only = sys.argv[2] if len(sys.argv) > 2 else ''  # "hdzero" or "analog": that part alone
+    only = sys.argv[2] if len(sys.argv) > 2 else ''  # "hdzero" or "analog": that part alone; "modes": modes() instead
+    if only == 'modes':
+        return modes(sim)
     if only == 'analog':
         pass
     elif os.path.exists(os.path.join(REC, 'r1-g12.cs16')):

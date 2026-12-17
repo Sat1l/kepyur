@@ -37,7 +37,7 @@ struct LineTimes {
 struct Frame {
   const uint8_t *data;  // the whole picture, line 0 first
   int width, height;    // DecoderOpts::width x PictureWindow::frame_lines(): 720 x 484 (NTSC) / 720 x 576 (PAL)
-  const VideoStd *std;  // the analog standard (nullptr: an HDZero picture, 960 x 720)
+  const VideoStd *std;  // the analog standard (nullptr: an HDZero picture, its mode's size: 960 x 720, 720 x 536, 1440 x 1080)
   int y0 = 0, y1 = height;  // the lines that are new with this frame (unless said: all of them) ...
   LineTimes times{};    // ... and when they were taken
   int fps = 0;          // nominal frame rate for digital video (analog uses std)
@@ -73,6 +73,8 @@ struct DecoderStats {
   // depth of better times (MHz; 0: none yet), which a weak signal does not show (its levels shrink together).
   float sync_snr = 0, depth_ref = 0;
   float filter_mhz = 0;                   // the front end's channel filter: how wide (0: out) ...
+  float filter_centre = 0;                // ... its middle as the samples now coming went through it (MHz) ...
+  float filter_levels = 0, filter_spectrum = 0;  // ... the width each rule last asked for (ChannelFilter::by_levels) ...
   uint64_t filter_changes = 0;            // ... and how often it has come in, gone out or been retuned
 };
 
@@ -149,8 +151,7 @@ class FrontEnd {
 public:
   FrontEnd(double fs_in, double shift_hz, FrameSink sink, const DecoderOpts &o = {}, const PictureOpts &p = {});
   ~FrontEnd();
-  void set_shift(double shift_hz);  // carrier offset from the stream centre (Hz) to bring to 0
-  double shift() const { return _shift; }
+  double shift() const { return _shift; }  // carrier offset from the stream centre (Hz) brought to 0
   // Any thread. decode() takes the new set at the next line of video.
   void set_picture(const PictureOpts &p) { _picture.store(p, std::memory_order_relaxed); }
   void feed(const cf *x, size_t n);  // demod + decode
@@ -177,6 +178,9 @@ private:
   int _phase = 0;                  // start of the next halfband window in the next chunk (0 or 1)
   std::vector<float> _dbuf;
   std::atomic<PictureOpts> _picture;  // set_picture(): read by the decoder at each line
+  // The carrier's offset from the stream centre (Hz), to bring to 0: the constructor's, for the front end's life (the
+  // channel filter knows by it where the adapter's DC lies).
+  void set_shift(double shift_hz);
   void tune(double hz);
   Decoder *_dec;
   ChannelFilter *_chan = nullptr;  // the channel filter (channel_filter.h); null: none (DecoderOpts::channel_filter)

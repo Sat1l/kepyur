@@ -1,5 +1,5 @@
 <script>
-  // MainActivity's video view: the 4:3 picture as large as fits (AspectFrame), centred; over it the OSD, static,
+  // MainActivity's video view: the picture (4:3, or 16:9 when an HDZero VTX says so) as large as fits (AspectFrame), centred; over it the OSD, static,
   // pill and stutter border; over the whole window the edge stripes, the readout and the stats. The picture layer
   // slides into its left letterbox while the channel panel is open.
   import { onMount } from 'svelte';
@@ -18,8 +18,8 @@
   let canvas;
   let readoutH = $state(0);
 
-  const pw = $derived(Math.min(w, (h * 4) / 3));
-  const ph = $derived((pw * 3) / 4);
+  const pw = $derived(Math.min(w, h * app.aspect));
+  const ph = $derived(pw / app.aspect);
   const letterbox = $derived((w - pw) / 2);
   const placement = $derived(placeReadout(app.settings.readoutPos, letterbox));
   const running = $derived(app.state === AppState.RUNNING || app.unplugged);
@@ -47,7 +47,7 @@
     </div>
   </div>
   {#if running && app.video}
-    <EdgeStripes left={app.video.left} right={app.video.right} pulse={app.video.pulse} />
+    <EdgeStripes tone={app.video.edge} pulse={app.video.pulse} />
   {/if}
   {#if showReadout}
     <Readout video={app.video} {placement} bind:height={readoutH} />
