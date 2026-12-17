@@ -47,11 +47,10 @@ void mix_dc(const int16_t *__restrict iq, const float *__restrict cr, const floa
 #if defined(__APPLE__) && defined(__aarch64__)
 // The notch estimator consumes eight pairs per update. Sum them as integers
 // while they are in registers, then mix both halves with the same bias.
-inline void mix_group8(const int16_t *iq, const float *cr, const float *ci, float *xr, float *xi,
-                       float di, float dq, int32_t &sum_i, int32_t &sum_q) {
+inline float32x2_t mix_group8(const int16_t *iq, const float *cr, const float *ci, float *xr, float *xi,
+                              float32x2_t bias) {
   const int16x8x2_t pairs = vld2q_s16(iq);
-  sum_i += vaddlvq_s16(pairs.val[0]);
-  sum_q += vaddlvq_s16(pairs.val[1]);
+  const f4 di = vdupq_lane_f32(bias, 0), dq = vdupq_lane_f32(bias, 1);
   const auto mix_four = [&](int j, int16x4_t iv, int16x4_t qv) {
     const f4 a = vcvtq_f32_s32(vmovl_s16(iv)) - di;
     const f4 b = vcvtq_f32_s32(vmovl_s16(qv)) - dq;
@@ -63,6 +62,8 @@ inline void mix_group8(const int16_t *iq, const float *cr, const float *ci, floa
   };
   mix_four(0, vget_low_s16(pairs.val[0]), vget_low_s16(pairs.val[1]));
   mix_four(4, vget_high_s16(pairs.val[0]), vget_high_s16(pairs.val[1]));
+  const int32x4_t sums = vpaddq_s32(vpaddlq_s16(pairs.val[0]), vpaddlq_s16(pairs.val[1]));
+  return vcvt_n_f32_s32(vpadd_s32(vget_low_s32(sums), vget_high_s32(sums)), 3);
 }
 #endif
 
@@ -197,13 +198,15 @@ void Resampler::mix_corrected(const int16_t *iq, size_t at, int count) {
 #if defined(__APPLE__) && defined(__aarch64__)
     // Complete groups have no partial sum to carry between mixer calls.
     if (!notch_fill_) {
+      float32x2_t dc_v{dc.real(), dc.imag()}, low_v{low.real(), low.imag()};
       for (; i + group <= count; i += group) {
-        const auto bias = dc - gain * low;
-        int32_t si = 0, sq = 0;
-        mix_group8(iq + 2 * i, cr + i, ci + i, xr + i, xi + i,
-                   bias.real(), bias.imag(), si, sq);
-        update(si, sq);
+        const float32x2_t bias = vfma_n_f32(dc_v, low_v, -gain);
+        const float32x2_t ac = mix_group8(iq + 2 * i, cr + i, ci + i, xr + i, xi + i, bias) - dc_v;
+        dc_v = vfma_n_f32(dc_v, ac, rate);
+        low_v = vfma_n_f32(low_v, ac - low_v, rate);
       }
+      dc = {vget_lane_f32(dc_v, 0), vget_lane_f32(dc_v, 1)};
+      low = {vget_lane_f32(low_v, 0), vget_lane_f32(low_v, 1)};
       if (i == count) break;
     }
 #endif

@@ -57,8 +57,10 @@
   std::mutex _frameLock;
   PlaybackTiming _timing;
   BOOL _stablePlayback;
+  bool _previewQueued;
   CVPixelBufferPoolRef _pool;
   CMVideoFormatDescriptionRef _format;
+  CVPixelBufferRef _lastNanoPixels;
   int _width, _height;
 }
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -92,9 +94,29 @@
   _osd->screen = osd;
   _osd.needsDisplay = YES;
 }
+- (void)rememberNanoPixels:(CVPixelBufferRef)pixels {
+  if (pixels) CVPixelBufferRetain(pixels);
+  if (_lastNanoPixels) CVPixelBufferRelease(_lastNanoPixels);
+  _lastNanoPixels = pixels;
+}
+- (BOOL)enqueuePixels:(CVPixelBufferRef)pixels at:(CMTime)pts immediately:(BOOL)immediately {
+  if (!_format) CMVideoFormatDescriptionCreateForImageBuffer(nil, pixels, &_format);
+  CMSampleTimingInfo timing{kCMTimeInvalid, pts, kCMTimeInvalid};
+  CMSampleBufferRef sample = nullptr;
+  if (!_format || CMSampleBufferCreateReadyWithImageBuffer(nil, pixels, _format, &timing, &sample)) return NO;
+  if (immediately) {
+    auto props = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(CMSampleBufferGetSampleAttachmentsArray(sample, true), 0);
+    CFDictionarySetValue(props, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
+  }
+  [_renderer enqueueSampleBuffer:sample];
+  CFRelease(sample);
+  return YES;
+}
 - (void)clearPicture {
   std::lock_guard guard(_frameLock);
   _timing = {};
+  _previewQueued = false;
+  [self rememberNanoPixels:nullptr];
   [_renderer flushWithRemovalOfDisplayedImage:YES completionHandler:nil];
   [_obsOutput clearPicture];
   _osd->screen = {};
@@ -106,6 +128,10 @@
   _stablePlayback = stable;
   _timing = {};
   [_renderer flush];
+  // Keep the accepted picture on screen if the signal fades as playback switches.
+  if (stable && _lastNanoPixels &&
+      [self enqueuePixels:_lastNanoPixels at:CMClockGetTime(CMClockGetHostTimeClock()) immediately:YES])
+    _previewQueued = false;
 }
 - (BOOL)enableOBSOutput:(BOOL)enabled failure:(NSString **)failure {
   OBSOutput *output = enabled ? [[OBSOutput alloc] initWithFailure:failure] : nil;
@@ -115,18 +141,23 @@
   return YES;
 }
 - (void)dealloc {
+  if (_lastNanoPixels) CVPixelBufferRelease(_lastNanoPixels);
   if (_pool) CVPixelBufferPoolRelease(_pool);
   if (_format) CFRelease(_format);
 }
 - (void)presentFrame:(const kp::Frame &)frame {
   @autoreleasepool {
     std::lock_guard guard(_frameLock);
+    const bool complete = frame.finished();
+    if ((_stablePlayback && !complete && !frame.restored) || (frame.restored && !_previewQueued)) return;
     if (_renderer.status == AVQueuedSampleBufferRenderingStatusFailed) {
       [_renderer flush];
       _timing = {};
     }
-    bool display = _renderer.readyForMoreMediaData;
-    const bool output = frame.finished() && [_obsOutput hasClients];
+    // Give each displayed preview one resolution even when the renderer is full.
+    const bool resolvesPreview = _previewQueued && (complete || frame.restored);
+    bool display = resolvesPreview || _renderer.readyForMoreMediaData;
+    const bool output = complete && [_obsOutput hasClients];
     if (!display && !output) return;
     if (!_pool || _width != frame.width || _height != frame.height) {
       if (_pool) {
@@ -135,6 +166,7 @@
         CVPixelBufferPoolRelease(_pool);
       }
       if (_format) CFRelease(_format);
+      [self rememberNanoPixels:nullptr];
       _pool = nullptr;
       _format = nullptr;
       _width = frame.width;
@@ -149,7 +181,7 @@
     }
     const CMTime now = CMClockGetTime(CMClockGetHostTimeClock());
     CMTime pts = now;
-    if (display && _stablePlayback) {
+    if (display && _stablePlayback && !frame.restored) {
       const double period = frame.std ? (frame.std->field_lines + 0.5) * frame.std->T_us * 1e-6
                                       : 1.0 / (frame.fps > 0 ? frame.fps : 60);
       const auto scheduled = _timing.schedule(CMTimeGetSeconds(now), period);
@@ -161,7 +193,9 @@
     static NSDictionary *const immediateLimit = @{(id)kCVPixelBufferPoolAllocationThresholdKey: @4};
     static NSDictionary *const pacedLimit = @{(id)kCVPixelBufferPoolAllocationThresholdKey: @10};
     static NSDictionary *const outputLimit = @{(id)kCVPixelBufferPoolAllocationThresholdKey: @12};
-    NSDictionary *limit = output ? outputLimit : (_stablePlayback ? pacedLimit : immediateLimit);
+    // A replacement may need one surface beyond the normal display and OBS pool limits.
+    static NSDictionary *const replacementLimit = @{(id)kCVPixelBufferPoolAllocationThresholdKey: @13};
+    NSDictionary *limit = resolvesPreview ? replacementLimit : output ? outputLimit : _stablePlayback ? pacedLimit : immediateLimit;
     if (CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, _pool, (__bridge CFDictionaryRef)limit, &pixels)) return;
     if (CVPixelBufferLockBaseAddress(pixels, 0) == kCVReturnSuccess) {
       vImage_Buffer source = {const_cast<uint8_t *>(frame.data), (size_t)_height, (size_t)_width, (size_t)_width * 4};
@@ -170,20 +204,10 @@
       const uint8_t rgbaToBgra[] = {2, 1, 0, 3};
       vImagePermuteChannels_ARGB8888(&source, &target, rgbaToBgra, kvImageDoNotTile);
       CVPixelBufferUnlockBaseAddress(pixels, 0);
+      if (complete && frame.fps == 90 && !frame.std) [self rememberNanoPixels:pixels];
       if (output) [_obsOutput publishPixels:pixels];
-      if (display) {
-        if (!_format) CMVideoFormatDescriptionCreateForImageBuffer(nil, pixels, &_format);
-        CMSampleTimingInfo timing{kCMTimeInvalid, pts, kCMTimeInvalid};
-        CMSampleBufferRef sample = nullptr;
-        if (_format && !CMSampleBufferCreateReadyWithImageBuffer(nil, pixels, _format, &timing, &sample)) {
-          if (!_stablePlayback) {
-            auto props = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(CMSampleBufferGetSampleAttachmentsArray(sample, true), 0);
-            CFDictionarySetValue(props, kCMSampleAttachmentKey_DisplayImmediately, kCFBooleanTrue);
-          }
-          [_renderer enqueueSampleBuffer:sample];
-          CFRelease(sample);
-        }
-      }
+      if (display && [self enqueuePixels:pixels at:pts immediately:!_stablePlayback || frame.restored])
+        _previewQueued = !complete && !frame.restored;
     }
     CVPixelBufferRelease(pixels);
   }

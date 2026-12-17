@@ -114,6 +114,16 @@ if(NOT ANDROID)
 
   add_test(NAME hdz_picture COMMAND ${PY} ${T}/check_picture.py $<TARGET_FILE:hdz_replay>)
   set_tests_properties(hdz_picture PROPERTIES LABELS kp)
+  add_executable(kp_chroma_repair_test tests/chroma_repair_test.cpp)
+  target_link_libraries(kp_chroma_repair_test PRIVATE hdz_dsp)
+  target_compile_options(kp_chroma_repair_test PRIVATE -UNDEBUG)
+  add_test(NAME chroma_repair COMMAND kp_chroma_repair_test)
+  set_tests_properties(chroma_repair PROPERTIES LABELS kp)
+  add_executable(kp_chroma_denoise_test tests/chroma_denoise_test.cpp)
+  target_link_libraries(kp_chroma_denoise_test PRIVATE hdz_dsp)
+  target_compile_options(kp_chroma_denoise_test PRIVATE -UNDEBUG)
+  add_test(NAME chroma_denoise COMMAND kp_chroma_denoise_test)
+  set_tests_properties(chroma_denoise PROPERTIES LABELS kp)
 
   # The other HDZero checks read kepyur-hd's recordings and Python reference (89 GB, not in any repository): they are
   # only there where that directory is

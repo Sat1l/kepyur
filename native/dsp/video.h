@@ -33,6 +33,7 @@ struct LineTimes {
 // (PictureOpts::strips) a field goes out as several frames instead, each as soon as its lines are drawn: in order
 // down the picture without gaps or overlaps, from line 0 to the bottom. The one that reaches the bottom finishes
 // the picture (finished()); until then the lines from y1 down are still the picture before's.
+// Nano 90 can also replace a preview with the last accepted picture if reception fails (restored).
 struct Frame {
   const uint8_t *data;  // the whole picture, line 0 first
   int width, height;    // DecoderOpts::width x PictureWindow::frame_lines(): 720 x 484 (NTSC) / 720 x 576 (PAL)
@@ -40,7 +41,8 @@ struct Frame {
   int y0 = 0, y1 = height;  // the lines that are new with this frame (unless said: all of them) ...
   LineTimes times{};    // ... and when they were taken
   int fps = 0;          // nominal frame rate for digital video (analog uses std)
-  bool finished() const { return y1 >= height; }
+  bool restored = false;  // replaces a discarded Nano 90 preview with the last accepted picture
+  bool finished() const { return y1 >= height && !restored; }
 };
 using FrameSink = std::function<void(const Frame &)>;
 

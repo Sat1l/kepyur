@@ -19,6 +19,7 @@ namespace {
 constexpr double kScanCapture = 0.03; // s of IQ per scan step: the decoder's lock-on reads ~10 ms, then tracks
 constexpr int kGainBanks = 488;       // the gain controller's stretch: 100 ms
 constexpr int kAvgCycles = 8;         // scattered-pilot cycles the front end's channel estimate averages
+constexpr int kNanoPrepareRows = 52;  // begin reconstruction about 2 ms before the picture is complete
 // Latency's fixed part, ms: the mean age of `rows` picture rows when the equalizer gives them out together (a
 // whole frame, or a strip). Half of their share of the symbols a frame's picture takes (its first 17 are the
 // header: FrontEnd::equalize_symbol), and the symbols it waits for after their last before that one is equalized
@@ -104,6 +105,7 @@ void Radio::stop_hdz() {
 
 // A mode change: what is on its way through the pipeline is of the watch before.
 void Radio::reset_hdz() {
+  ++_watch_id;
   _rs.reset();
   _lv_power = _lv_power_b = 0;
   _lv_banks = 0;
@@ -416,7 +418,7 @@ void Radio::frontend_loop() {
             _eq.front().gap = true;  // the batch after the drop
           }
           blk.ts[3] = Clock::now();
-          _eq.push_back(EBatch{fe, std::move(syms), false, blk.ts});
+          _eq.push_back(EBatch{fe, std::move(syms), false, blk.ts, blk.watch});
         }
       }
       _eqcv.notify_one();
@@ -467,11 +469,14 @@ void Radio::equalize_loop() {
     }
     if (b.fe) {
       const auto ta = Clock::now();
-      if (b.gap) b.fe->equalize_gap();  // symbols are missing: as an unlock, the frame in progress is dropped and the next start awaited
       done.clear();
       _eq_ts = b.ts;
+      _eq_watch = b.watch;
       _eq_nano_540p90 = b.fe->nano_540p90();
-      b.fe->set_strips(_strips ? _hdz_rows.load() : 0);
+      if (b.gap) b.fe->equalize_gap(_on_cells);
+      b.fe->set_strips(_eq_nano_540p90 ? kNanoPrepareRows : (_strips ? _hdz_rows.load() : 0));
+      b.fe->set_nano_progressive(_nano_progressive);
+      b.fe->set_nano_chroma_repair(_nano_chroma_repair && !_nano_progressive);
       b.fe->equalize(std::move(b.syms), _on_cells, done);  // (it keeps the batch a few rounds: hdz::EqIn)
       if (const hdz::Osd &o = b.fe->osd(); o.packets != link_packets || b.fe.get() != link_fe) {
         std::lock_guard<std::mutex> l(_m);
@@ -498,31 +503,52 @@ void Radio::equalize_loop() {
 }
 
 void Radio::on_cells(const uint8_t *cells, size_t n, int row0, int row1) {
-  std::vector<uint8_t> v;
+  if (!cells) {
+    {
+      std::lock_guard<std::mutex> l(_hdqm);
+      _nano_cancelled = _nano_picture_id;
+      if (!_hdq.empty() && _hdq.front().is_nano_prefix() && _hdq.front().picture_id == _nano_picture_id) {
+        _hdpool.push_back(std::move(_hdq.front().cells));
+        _hdq.pop_front();
+      }
+    }
+    _hdqcv.notify_one();
+    return;
+  }
+  if (_eq_nano_540p90 && row0 == 0) {
+    ++_nano_picture_id;
+    _nano_picture_denoise = _nano_chroma_denoise;
+  }
+  HFrame frame{{}, _eq_ts, row0, row1, _eq_nano_540p90, _nano_picture_id, _eq_watch, _nano_picture_denoise};
   {
     std::lock_guard<std::mutex> l(_hdqm);
-    if (!_hdpool.empty()) {
-      v = std::move(_hdpool.back());
+    // Keep an optional prefix only while there are no completed pictures to decode. A new job can replace it
+    // if the decoder has yet to start it, since the final Nano 90 job always carries the complete stream.
+    if (!_hdq.empty() && _hdq.front().is_nano_prefix()) {
+      frame.cells = std::move(_hdq.front().cells);
+      _hdq.pop_front();
+    } else if (frame.is_nano_prefix() && !_hdq.empty()) {
+      return;
+    } else if (!_hdpool.empty()) {
+      frame.cells = std::move(_hdpool.back());
       _hdpool.pop_back();
     }
   }
-  // the new rows' cells only, in their place: decode_rows reads no others (and what a vector from the pool has
-  // before them is of an older frame)
-  const size_t from = std::min(n, size_t(row0) * hdz::UNITS * hdz::UNIT);
-  v.resize(n);
-  std::copy(cells + from, cells + n, v.begin() + from);
+  // Other HDZero layouts only need the new rows from each strip.
+  const size_t from = frame.nano_540p90 ? 0 : std::min(n, size_t(row0) * hdz::UNITS * hdz::UNIT);
+  frame.cells.resize(n);
+  std::copy(cells + from, cells + n, frame.cells.begin() + from);
   {
     std::lock_guard<std::mutex> l(_hdqm);
     size_t rows = 0;
-    for (const HFrame &h : _hdq) rows += h.row1 - h.row0;
+    for (const HFrame &h : _hdq) rows += h.row1 - (h.nano_540p90 ? 0 : h.row0);
     if (rows >= kDecodeQueue * hdz::ROWS) {  // the decoder is behind: drop the oldest frame (or strip), never wait
       _hdpool.push_back(std::move(_hdq.front().cells));
       _hdq.pop_front();
       _ddropped++;
     }
-    Stamps ts = _eq_ts;  // of the batch whose symbols completed these rows
-    ts[4] = Clock::now();
-    _hdq.push_back(HFrame{std::move(v), ts, row0, row1, _eq_nano_540p90});
+    frame.ts[4] = Clock::now();
+    _hdq.push_back(std::move(frame));
   }
   _hdqcv.notify_one();
 }
@@ -565,28 +591,53 @@ void Radio::decode_hdz_loop() {
   uint64_t decoded_at_last = _decoded;
   double lat_sum[7] = {};  // this second's frames (or strips): usb_q, resample, front_end, equalize, decode_q, decode, frame
   int lat_n = 0;
+  const auto &nano_layout = hdz::NANO_540P90;
+  const size_t nano_row_bytes = size_t(nano_layout.width) * 4;
+  const size_t nano_bytes = nano_row_bytes * nano_layout.height;
+  std::vector<uint8_t> last_nano;
+  std::vector<uint8_t> repaired_nano;
+  Clock::time_point last_nano_at{};
+  bool have_nano = false;
+  uint64_t nano_watch = 0, preview_id = 0;
+  int preview_lines = 0;
+  Clock::time_point preview_until{};
+  uint64_t prepared_id = 0;
+  int prepared_rows = 0;
   while (!_stop) {
-    std::vector<uint8_t> cells;
-    Stamps ts;
-    int row0 = 0, row1 = 0;
-    bool nano_540p90 = false;
+    HFrame frame{};
     {
       std::unique_lock<std::mutex> l(_hdqm);
-      _hdqcv.wait_for(l, std::chrono::milliseconds(200), [&] { return !_hdq.empty() || _stop; });
+      const auto deadline = preview_lines ? preview_until : Clock::now() + std::chrono::milliseconds(200);
+      _hdqcv.wait_until(l, deadline, [&] {
+        return !_hdq.empty() || _stop || (preview_lines && _nano_cancelled >= preview_id);
+      });
       if (!_hdq.empty()) {
-        cells = std::move(_hdq.front().cells);
-        ts = _hdq.front().ts;
-        row0 = _hdq.front().row0, row1 = _hdq.front().row1;
-        nano_540p90 = _hdq.front().nano_540p90;
+        frame = std::move(_hdq.front());
         _hdq.pop_front();
       }
     }
-    if (!cells.empty()) {
+    const bool finishing_preview = frame.nano_540p90 && frame.picture_id == preview_id && frame.row1 == hdz::NANO90_ROWS;
+    if (preview_lines && (_nano_cancelled >= preview_id || (!finishing_preview && Clock::now() >= preview_until))) {
+      if (!_stop && _live == static_cast<int>(Kind::Hdz) && nano_watch == _watch_id)
+        _frames(Frame{last_nano.data(), nano_layout.width, nano_layout.height, nullptr, 0, nano_layout.height, {}, 90, true});
+      preview_lines = 0;
+    }
+    if (!frame.cells.empty()) {
       const auto ta = Clock::now();
-      const auto &layout = hdz::NANO_540P90;
-      const Job task{&cells, nano_540p90 ? layout.decode_rows : hdz::decode_rows};
+      const bool nano = frame.nano_540p90, prepare = frame.is_nano_prefix();
+      if (nano && frame.watch != _watch_id) continue;
+      if (nano && nano_watch != frame.watch) {
+        nano_watch = frame.watch;
+        preview_lines = 0;
+        have_nano = false;
+      }
+      DecodeRows decode = hdz::decode_rows;
+      if (nano) decode = frame.denoise ? hdz::decode_nano90_denoised_rows : nano_layout.decode_rows;
+      const Job task{&frame.cells, decode};
+      const int row0 = nano ? (frame.picture_id == prepared_id ? prepared_rows : 0) : frame.row0;
+      const int row1 = frame.row1;
       next_row = row0, end_row = row1;
-      if (row1 - row0 > kHdzStripRows) {  // the helper's wake-up is worth it for a full picture
+      if (!prepare && row1 - row0 > kHdzStripRows) {  // the optional prefix has time to run on one thread
         {
           std::lock_guard<std::mutex> l(hm);
           job = task;
@@ -599,26 +650,63 @@ void Radio::decode_hdz_loop() {
         job = {};  // if the helper never woke, this thread did every row
         hcv.wait(l, [&] { return !helping; });
       }
-      if (nano_540p90) {
-        if (_live == static_cast<int>(Kind::Hdz))
-          _frames(Frame{rgbx.data(), layout.width, layout.height, nullptr, 0, layout.height, {}, 90});
+      const bool live = _live == static_cast<int>(Kind::Hdz) && (!nano || nano_watch == _watch_id);
+      if (prepare) {
+        prepared_id = frame.picture_id;
+        prepared_rows = frame.row1;
+        const bool same_preview = preview_id == frame.picture_id;
+        if (live && have_nano && _nano_progressive && frame.is_nano_preview() && frame.picture_id > _nano_cancelled &&
+            (!same_preview || Clock::now() < preview_until)) {
+          const int y0 = same_preview ? preview_lines : 0;
+          const int y1 = 8 * frame.row1;
+          const size_t end = nano_row_bytes * y1;
+          std::copy(last_nano.data() + end, last_nano.data() + nano_bytes, rgbx.data() + end);
+          // Restore even if USB stops delivering banks and the equalizer cannot report an interrupted picture.
+          if (!y0) preview_until = Clock::now() + std::chrono::milliseconds(12);
+          preview_id = frame.picture_id;
+          preview_lines = y1;
+          _frames(Frame{rgbx.data(), nano_layout.width, nano_layout.height, nullptr, y0, y1, {}, 90});
+        }
       } else {
-        if (_live == static_cast<int>(Kind::Hdz))
+        prepared_id = 0;
+        if (nano) {
+          const int y0 = preview_id == frame.picture_id ? preview_lines : 0;
+          preview_lines = 0;
+          const bool progressive = _nano_progressive;
+          const bool repair = _nano_chroma_repair && !progressive;
+          const auto history_age = frame.ts[0] - last_nano_at;
+          const uint8_t *picture = rgbx.data();
+          // Use the preceding accepted picture before block repair. Repairs cannot become their own reference.
+          if (live && repair && have_nano && history_age > Clock::duration::zero() &&
+              history_age < std::chrono::milliseconds(17) &&
+              hdz::repair_nano_chroma(frame.cells.data(), frame.cells.size(), picture, last_nano.data(), repaired_nano))
+            picture = repaired_nano.data();
+          if (live) _frames(Frame{picture, nano_layout.width, nano_layout.height, nullptr, y0, nano_layout.height, {}, 90});
+          have_nano = live && (progressive || repair);
+          if (have_nano) {
+            last_nano.assign(rgbx.data(), rgbx.data() + nano_bytes);
+            last_nano_at = frame.ts[0];
+          }
+        } else if (live) {
           _frames(Frame{rgbx.data(), hdz::W, hdz::H, nullptr, 8 * row0, 8 * row1, {}, 60});
-      }
-      if (nano_540p90 || row1 == hdz::ROWS) {  // a frame is done: with its last strip
-        _decoded++;
-        _last_frame_ms = now_ms();
+        }
+        if (nano || row1 == hdz::ROWS) {  // a frame is done: with its last strip
+          _decoded++;
+          _last_frame_ms = now_ms();
+        }
       }
       const auto tb = Clock::now();
-      for (int i = 0; i < 4; i++) lat_sum[i] += ms_between(ts[i], ts[i + 1]);
-      lat_sum[4] += ms_between(ts[4], ta);
-      lat_sum[5] += ms_between(ta, tb);
-      lat_sum[6] += nano_540p90 ? (500.0 / 90 + 15 * hdz::T / 27e3) : rows_age_ms(row1 - row0);
-      lat_n++;
+      if (!prepare) {
+        const auto &ts = frame.ts;
+        for (int i = 0; i < 4; i++) lat_sum[i] += ms_between(ts[i], ts[i + 1]);
+        lat_sum[4] += ms_between(ts[4], ta);
+        lat_sum[5] += ms_between(ta, tb);
+        lat_sum[6] += nano ? (500.0 / 90 + 15 * hdz::T / 27e3) : rows_age_ms(row1 - row0);
+        lat_n++;
+      }
       busy += std::chrono::duration<double>(tb - ta).count();
       std::lock_guard<std::mutex> l(_hdqm);
-      if (_hdpool.size() < 2 * kDecodeQueue) _hdpool.push_back(std::move(cells));
+      if (_hdpool.size() < 2 * kDecodeQueue) _hdpool.push_back(std::move(frame.cells));
     }
     const int64_t t = now_ms();
     if (t - t0 >= 1000) {

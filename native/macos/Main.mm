@@ -11,6 +11,8 @@
 enum class State { Offline, Opening, Live, Preview, Closing };
 static NSString *stringOf(const std::string &value) { return [NSString stringWithUTF8String:value.c_str()]; }
 static NSString *const kStablePlaybackKey = @"StablePlayback";
+static NSString *const kChromaRepairKey = @"Nano90ChromaRepair";
+static NSString *const kChromaDenoiseKey = @"Nano90ChromaDenoise";
 
 @interface ReceiverWindow : NSObject <NSApplicationDelegate>
 @end
@@ -20,7 +22,7 @@ static NSString *const kStablePlaybackKey = @"StablePlayback";
   VideoView *_video;
   NSTextField *_hint, *_status;
   NSButton *_connect, *_preview, *_scan, *_tune;
-  NSButton *_obsOutput;
+  NSButton *_obsOutput, *_chromaRepair, *_chromaDenoise;
   NSPopUpButton *_pilots, *_system;
   NSSegmentedControl *_playback;
   NSComboBox *_channel;
@@ -66,10 +68,28 @@ static NSString *const kStablePlaybackKey = @"StablePlayback";
 - (NSButton *)button:(NSString *)title action:(SEL)action {
   return [NSButton buttonWithTitle:title target:self action:action];
 }
-- (void)changePlayback:(id)sender {
+- (void)applyPlayback {
   const bool stable = _playback.selectedSegment == 1;
   [_video setStablePlayback:stable];
+  _chromaRepair.enabled = stable;
+  if (_state == State::Live) {
+    _radio->set_nano_progressive(!stable);
+    _radio->set_nano_chroma_repair(stable && _chromaRepair.state == NSControlStateValueOn);
+    _radio->set_nano_chroma_denoise(_chromaDenoise.state == NSControlStateValueOn);
+  }
+}
+- (void)changePlayback:(id)sender {
+  [self applyPlayback];
+  const bool stable = _playback.selectedSegment == 1;
   [NSUserDefaults.standardUserDefaults setBool:stable forKey:kStablePlaybackKey];
+}
+- (void)changeChromaRepair:(id)sender {
+  [self applyPlayback];
+  [NSUserDefaults.standardUserDefaults setBool:_chromaRepair.state == NSControlStateValueOn forKey:kChromaRepairKey];
+}
+- (void)changeChromaDenoise:(id)sender {
+  [self applyPlayback];
+  [NSUserDefaults.standardUserDefaults setBool:_chromaDenoise.state == NSControlStateValueOn forKey:kChromaDenoiseKey];
 }
 - (void)changeOBSOutput:(id)sender {
   NSString *failure = nil;
@@ -138,12 +158,22 @@ static NSString *const kStablePlaybackKey = @"StablePlayback";
   _playback = [NSSegmentedControl segmentedControlWithLabels:@[@"Low latency", @"Stable"]
        trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(changePlayback:)];
   _playback.accessibilityLabel = @"Viewing mode";
-  [_playback setToolTip:@"Display each frame as soon as it is decoded" forSegment:0];
+  [_playback setToolTip:@"Display video as soon as it is decoded. HDZero 540p90 can update in strips." forSegment:0];
   [_playback setToolTip:@"Buffer about 40 ms for smoother playback" forSegment:1];
   _playback.translatesAutoresizingMaskIntoConstraints = NO;
   _playback.selectedSegment = [NSUserDefaults.standardUserDefaults boolForKey:kStablePlaybackKey] ? 1 : 0;
-  [_video setStablePlayback:_playback.selectedSegment == 1];
   [root addSubview:_playback];
+  _chromaRepair = [NSButton checkboxWithTitle:@"Chroma repair" target:self action:@selector(changeChromaRepair:)];
+  _chromaRepair.toolTip = @"Reduce color speckles in Stable HDZero 540p90 using the previous picture";
+  _chromaRepair.state = [NSUserDefaults.standardUserDefaults boolForKey:kChromaRepairKey] ? NSControlStateValueOn : NSControlStateValueOff;
+  _chromaRepair.translatesAutoresizingMaskIntoConstraints = NO;
+  [root addSubview:_chromaRepair];
+  _chromaDenoise = [NSButton checkboxWithTitle:@"Chroma denoise" target:self action:@selector(changeChromaDenoise:)];
+  _chromaDenoise.toolTip = @"Soften fine color grain in HDZero 540p90, including Low latency";
+  _chromaDenoise.state = [NSUserDefaults.standardUserDefaults boolForKey:kChromaDenoiseKey] ? NSControlStateValueOn : NSControlStateValueOff;
+  _chromaDenoise.translatesAutoresizingMaskIntoConstraints = NO;
+  [root addSubview:_chromaDenoise];
+  [self applyPlayback];
   _obsOutput = [NSButton checkboxWithTitle:@"OBS Output" target:self action:@selector(changeOBSOutput:)];
   _obsOutput.toolTip = @"Publish decoded video on this Mac as a Syphon source";
   _obsOutput.translatesAutoresizingMaskIntoConstraints = NO;
@@ -159,11 +189,15 @@ static NSString *const kStablePlaybackKey = @"StablePlayback";
     [_hint.centerXAnchor constraintEqualToAnchor:_video.centerXAnchor],
     [_hint.centerYAnchor constraintEqualToAnchor:_video.centerYAnchor],
     [_status.leadingAnchor constraintEqualToAnchor:root.leadingAnchor constant:12],
-    [_status.trailingAnchor constraintLessThanOrEqualToAnchor:_obsOutput.leadingAnchor constant:-12],
+    [_status.trailingAnchor constraintLessThanOrEqualToAnchor:_chromaDenoise.leadingAnchor constant:-12],
     [_status.centerYAnchor constraintEqualToAnchor:_playback.centerYAnchor],
     [_playback.trailingAnchor constraintEqualToAnchor:root.trailingAnchor constant:-12],
     [_obsOutput.trailingAnchor constraintEqualToAnchor:_playback.leadingAnchor constant:-14],
     [_obsOutput.centerYAnchor constraintEqualToAnchor:_playback.centerYAnchor],
+    [_chromaRepair.trailingAnchor constraintEqualToAnchor:_obsOutput.leadingAnchor constant:-14],
+    [_chromaRepair.centerYAnchor constraintEqualToAnchor:_playback.centerYAnchor],
+    [_chromaDenoise.trailingAnchor constraintEqualToAnchor:_chromaRepair.leadingAnchor constant:-14],
+    [_chromaDenoise.centerYAnchor constraintEqualToAnchor:_playback.centerYAnchor],
     [_playback.bottomAnchor constraintEqualToAnchor:root.bottomAnchor constant:-8]
   ]];
   [self setState:State::Offline message:@"Connect the Archer T3U Plus over USB 3, or choose Preview to test playback."];
@@ -205,6 +239,9 @@ static NSString *const kStablePlaybackKey = @"StablePlayback";
   [self setState:State::Opening message:@"Looking for the Archer T3U Plus…"];
   VideoView *video = _video;
   const bool monitor = _diagnostics;
+  const bool progressive = _playback.selectedSegment == 0;
+  const bool repair = !progressive && _chromaRepair.state == NSControlStateValueOn;
+  const bool denoise = _chromaDenoise.state == NSControlStateValueOn;
   dispatch_async(_io, ^{
     @autoreleasepool {
       NSString *error = nil;
@@ -215,6 +252,9 @@ static NSString *const kStablePlaybackKey = @"StablePlayback";
         // Keep both receive paths in either playback mode. Selecting by
         // signal power can favour an antenna with stronger interference.
         self->_radio->set_diversity(kp::Diversity::Combine);
+        self->_radio->set_nano_progressive(progressive);
+        self->_radio->set_nano_chroma_repair(repair);
+        self->_radio->set_nano_chroma_denoise(denoise);
         if (monitor) self->_radio->watch(5658e6, kp::Kind::Hdz, true);
         else self->_radio->scan(kp::kBoth);
       } catch (const std::exception &e) {
@@ -231,6 +271,7 @@ static NSString *const kStablePlaybackKey = @"StablePlayback";
         self->_scan.title = monitor ? @"Scan" : @"Stop scan";
         [self setState:State::Live message:monitor ? @"Acquiring HDZero 540p90 on R1…" :
                                                     @"USB 3 connected. Scanning analog and HDZero channels…"];
+        [self applyPlayback];
         [self startTimer];
       });
     }

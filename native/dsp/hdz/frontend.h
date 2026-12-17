@@ -52,16 +52,17 @@ struct EqIn {
 
 class FrontEnd {
  public:
-  // cells: the frame's picture stream from its start, n_cells of it; picture rows row0 <= r < row1 of it are new and
-  // final. A whole frame at once (0, ROWS), or in strips (set_strips).
+  // cells points to the first n_cells of the picture stream. Rows row0 <= r < row1 are ready to decode.
+  // A whole frame at once (0 to ROWS or NANO90_ROWS), or in strips. With Nano 90 previews enabled, an empty
+  // interval with null cells discards the previews of the current picture.
   using FrameFn = std::function<void(const uint8_t *cells, size_t n_cells, int row0, int row1)>;
   // offset_hz: where the carrier sits in the input; avg_cycles: scattered-pilot cycles (4 symbols each) the
   // channel estimate averages, centred on the symbol it equalizes. antennas: 1, or 2 for the adapter's two paths
   // combined carrier by carrier (every push then takes the second antenna's samples too, as AntennaPrep leaves
   // them: same count, lined up with the first's).
   explicit FrontEnd(double offset_hz = -1.98e6, int avg_cycles = 8, int antennas = 1, bool correct_dc_notch = false, bool nano_540p90 = false);
-  // on_frame gets one byte per cell (thumb.stream_bits, XOR pattern applied), only for frames whose preamble and
-  // whole picture were received while locked.
+  // on_frame gets one byte per cell (thumb.stream_bits, XOR pattern applied). With the default whole-frame output,
+  // the callback is only made after the picture is accepted while locked.
   void push(const int16_t *iq, size_t pairs, const FrameFn &on_frame, const int16_t *iq_b = nullptr);
   // The same after the resampler: 27 MS/s samples with the carrier at 0 Hz, as Resampler::process writes them (so
   // the resampler can run on another thread). A front end fed only this way never uses its own resampler.
@@ -75,10 +76,14 @@ class FrontEnd {
   int antennas() const { return ants_; }
   bool nano_540p90() const { return nano_540p90_; }
   // Low latency: a frame's rows go to on_frame every `rows` of them (8 lines each), with the symbol that completes
-  // them, and what is left with its last; 0 (the default): the whole frame then. The equalizer's side.
+  // them, and what is left with its last. Nano 90 uses this for one privately decoded prefix.
   void set_strips(int rows) { strip_rows_ = rows; }
+  // Nano 90: enable earlier strips for display when the picture symbols are clean. The equalizer's side.
+  void set_nano_progressive(bool on) { nano_progressive_ = on; }
+  // Carry weak bit decisions in the spare upper nibble of Nano 90 picture cells.
+  void set_nano_chroma_repair(bool on) { nano_chroma_repair_ = on; }
   void equalize(std::vector<EqIn> &&batch, const FrameFn &on_frame, std::vector<std::vector<EqIn>> &done);
-  void equalize_gap() { eq_apply(EqIn::Unlock); }
+  void equalize_gap(const FrameFn &on_frame) { eq_apply(EqIn::Unlock, on_frame); }
   Status status() const;
   // The data link's state. Belongs to the equalizer's side (push, push_resampled or equalize's thread).
   const Osd &osd() const { return dl_.osd(); }
@@ -87,7 +92,7 @@ class FrontEnd {
  private:
   using cf = std::complex<float>;
   void run(const FrameFn &on_frame);
-  bool acquire();
+  bool acquire(const FrameFn &on_frame);
   bool cp_start(uint64_t a, int syms, int &best_i, std::complex<double> &best_w) const;
   void track(const FrameFn &on_frame);
   double fft_symbol(double start);
@@ -100,10 +105,11 @@ class FrontEnd {
   };
   int equalize_symbol(uint64_t s, const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt, const SecondIn *sec);
   void append_picture_cells(int ph, const float scale[2], size_t limit);
-  int frame_nano90(uint64_t sym, bool picture, int ph, const float scale[2]);
-  void eq_event(EqIn::Kind k);  // sync side: a lock or an unlock, to the equalizer in order with the symbols
-  void eq_apply(EqIn::Kind k);
-  void unlock();
+  int frame_nano90(uint64_t sym, bool picture, int ph, const float scale[2], float error);
+  int reject_nano90();
+  void eq_event(EqIn::Kind k, const FrameFn &on_frame);  // sync side: in order with the symbols
+  void eq_apply(EqIn::Kind k, const FrameFn &on_frame);
+  void unlock(const FrameFn &on_frame);
 
   static constexpr uint64_t RING = 1 << 19;  // 27 MS/s samples kept: 19 ms, more than the 200 symbols acquire reads
   static constexpr int BACK = 8;             // the FFT window starts this many samples inside the prefix
@@ -185,6 +191,8 @@ class FrontEnd {
   size_t n_cells_ = 0;
   int strip_rows_ = 0;  // set_strips
   int row_out_ = 0;     // rows of the frame in progress already given out
+  bool nano_progressive_ = false, nano_preview_ok_ = false, nano_previewed_ = false;
+  bool nano_chroma_repair_ = false;
   DataLink dl_;
 
   // status

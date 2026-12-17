@@ -2,6 +2,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace hdz {
 
@@ -34,5 +35,11 @@ struct PictureLayout {
   }
 };
 extern const PictureLayout NANO_720P60, NANO_540P90, NANO_540P60;
+void decode_nano90_denoised_rows(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, int row1, Profile *prof);
+
+// Repair isolated Nano 90 chroma outliers with uncertain DC bits, using spatial and recent temporal evidence.
+// Both inputs are unfiltered RGBX pictures. Reuse output's storage and return true when an output is written.
+bool repair_nano_chroma(const uint8_t *cells, size_t n_cells, const uint8_t *current, const uint8_t *previous,
+                        std::vector<uint8_t> &output);
 
 }  // namespace hdz

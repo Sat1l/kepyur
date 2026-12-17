@@ -86,6 +86,11 @@ public:
   // lines at a time, PictureOpts::strips; HDZero kHdzStripRows picture rows), from the next field or frame on.
   // For a sink that puts a strip on the screen at once: through a queue that shows every picture in turn it only costs.
   void set_strips(bool on) { _strips = on; }
+  // Nano 90: show early rows when reception is clean. The sink must accept previews and restore updates.
+  void set_nano_progressive(bool on) { _nano_progressive = on; }
+  // Nano 90 complete frames: conceal isolated chroma errors with the preceding accepted picture.
+  void set_nano_chroma_repair(bool on) { _nano_chroma_repair = on; }
+  void set_nano_chroma_denoise(bool on) { _nano_chroma_denoise = on; }
   // HDZero: how many picture rows a strip has, from the next frame on. kHdzStripRows unless said: 80 lines, 1.9 ms
   // of picture, 9 strips a frame.
   static constexpr int kHdzStripRows = 10;
@@ -119,6 +124,7 @@ public:
   //   frame    the picture's mean age when its frame is complete: half a frame, and the symbols the equalizer
   //            waits for after a frame's last before it finishes that one (from the decoder's constants: 8.6); in
   //            strips (set_strips) half a strip and those symbols: 1.5 (the Quest's larger strips: 2.2)
+  //            Nano 90 reports complete-frame latency, including when its early previews are enabled.
   // Both:
   //   display  what the FrameSink's owner reports with note_display (the app: until the frame is posted to
   //            the screen's queue; with front-buffer drawing: until it is drawn in the buffer the display shows);
@@ -233,6 +239,9 @@ private:
   std::thread _dsp;
   std::atomic<bool> _stop{false};
   std::atomic<bool> _strips{false};   // set_strips
+  std::atomic<bool> _nano_progressive{false};
+  std::atomic<bool> _nano_chroma_repair{false};
+  std::atomic<bool> _nano_chroma_denoise{false};
   std::atomic<int> _hdz_rows{kHdzStripRows};  // set_hdz_strip_rows
   std::atomic<float> _display_ms{0};  // note_display
   std::atomic<float> _screen_ms{0};   // note_screen
@@ -387,6 +396,7 @@ private:
     std::vector<hdz::EqIn> syms;
     bool gap;  // batches before this one were dropped: the frame in progress is lost
     Stamps ts;
+    uint64_t watch;
   };
   static constexpr size_t kEqQueue = 256;  // ~50 ms, about 5 symbols (43 kB) each
   std::thread _equalizer;
@@ -397,6 +407,9 @@ private:
   std::atomic<uint64_t> _edropped{0};
   double _eload = 0;  // under _m
   bool _eq_nano_540p90 = false;  // equalizer thread, from the front end for the batch in hand
+  uint64_t _nano_picture_id = 0;  // equalizer thread, identifies the prefix and final callback of a picture
+  bool _nano_picture_denoise = false;  // sampled once for all jobs of a picture
+  uint64_t _eq_watch = 0;  // equalizer thread: the batch in hand's watch
   Stamps _eq_ts{};    // equalizer thread: the batch in hand's
 
   // decode thread (and the helper it starts): picture streams from the equalizer, one per frame, or per strip of it
@@ -405,12 +418,19 @@ private:
     Stamps ts;
     int row0, row1;  // the picture rows to decode of it
     bool nano_540p90;
+    uint64_t picture_id;
+    uint64_t watch;
+    bool denoise = false;
+
+    bool is_nano_prefix() const { return nano_540p90 && row1 < hdz::NANO90_ROWS; }
+    bool is_nano_preview() const { return nano_540p90 && row1 <= 2 * hdz::NANO90_PREVIEW_ROWS; }
   };
   static constexpr size_t kDecodeQueue = 4;  // frames (in strips: as many rows)
   std::thread _hdecoder;
   std::mutex _hdqm;
   std::condition_variable _hdqcv;
   std::deque<HFrame> _hdq;
+  std::atomic<uint64_t> _nano_cancelled{0};  // last rejected candidate, ordered by picture ID
   std::vector<std::vector<uint8_t>> _hdpool;
   std::atomic<uint64_t> _decoded{0};
   std::atomic<int64_t> _last_frame_ms{-1};  // when the decoder last finished a frame; -1 before the first of a watch
@@ -426,7 +446,7 @@ private:
   std::atomic<bool> _fe_locked{false};  // front-end thread writes after every block: its lock, and the antenna
   std::atomic<float> _fe_reading{0};    // in use's signal over noise, dB
   hdz::FrontEnd::FrameFn _on_cells;  // used by the equalizer thread
-  uint64_t _watch_id = 0;
+  std::atomic<uint64_t> _watch_id{0};  // DSP thread advances it, decoder uses it to discard old previews
   double _rs_shift = 0;
   std::vector<int16_t> _hiq;    // the bank as int16 I, Q (LA value x 16, as .cs16 recordings)
   std::vector<int16_t> _hiq_b;  // antenna B's

@@ -45,6 +45,7 @@ constexpr float INNER_CLEAN = 0.258f, INNER_MIN = 0.1f, INNER_MAX = 0.3f;
 constexpr float INNER_NOISE = 0.42f;
 constexpr int INNER_EVERY = 8;
 constexpr float BAD_SYM = 0.016f;         // constellation error (-18 dB) of a symbol that is noise: -16 dB, a good one -23
+constexpr float NANO_PREVIEW_ERROR = 0.025f;  // -16 dB, within the clean picture cluster
 constexpr double KP = 0.1, KI = 0.0025, KF = 0.02;  // timing (proportional, integral) and carrier loop gains
 
 constexpr int carrier(int j) { return j - 513; }  // ofdm.K
@@ -171,14 +172,15 @@ void channel_gain(const float *h2r, const float *h2i, const float *cnt, float *a
   float sr[112], si[112];
   for (int n = 0; n < 111; n++) sr[n] = ur[n + 1] * ur[n] + ui[n + 1] * ui[n], si[n] = ui[n + 1] * ur[n] - ur[n + 1] * ui[n];
   sr[111] = 1, si[111] = 0;
-  for (int k = 0; k < 3; k++)
-    for (int n = 0; n < 112; n++) {
-      const float c = sr[n];
-      sr[n] = std::sqrt(std::max(0.0f, (1 + c) / 2)), si[n] = std::copysign(std::sqrt(std::max(0.0f, (1 - c) / 2)), si[n]);
-    }
+  // Only the cosine changes the next half angle. The sign of the sine stays the same.
+  for (int n = 0; n < 112; n++) {
+    const float cos_half = std::sqrt(std::max(0.0f, (1 + sr[n]) / 2));
+    const float cos_quarter = std::sqrt((1 + cos_half) / 2);
+    sr[n] = std::sqrt((1 + cos_quarter) / 2);
+    si[n] = std::copysign(std::sqrt(std::max(0.0f, (1 - cos_quarter) / 2)), si[n]);
+  }
   // the gains of carriers 0-3 and 4-7 of every gap (the second four are the first times step^4), four at a time
   // over the gaps, then laid out along the band
-  float lo_r[448], lo_i[448], hi_r[448], hi_i[448];
   for (int n = 0; n < 112; n++) {
     const float da = (amp[n + 1] - amp[n]) / 8, s1r = sr[n], s1i = -si[n];
     const float s2r = s1r * s1r - s1i * s1i, s2i = 2 * s1r * s1i, s4r = s2r * s2r - s2i * s2i, s4i = 2 * s2r * s2i;
@@ -186,14 +188,10 @@ void channel_gain(const float *h2r, const float *h2i, const float *cnt, float *a
     for (int i = 0; i < 4; i++) {
       const float qr = pr * s4r - pi * s4i, qi = pr * s4i + pi * s4r;
       const float inv = 1.0f / (amp[n] + da * float(i) + 1e-30f), inv4 = 1.0f / (amp[n] + da * float(i + 4) + 1e-30f);
-      lo_r[4 * n + i] = pr * inv, lo_i[4 * n + i] = pi * inv, hi_r[4 * n + i] = qr * inv4, hi_i[4 * n + i] = qi * inv4;
+      g_re[8 * n + i] = pr * inv, g_im[8 * n + i] = pi * inv, g_re[8 * n + i + 4] = qr * inv4, g_im[8 * n + i + 4] = qi * inv4;
       const float t = pr * s1r - pi * s1i;
       pi = pr * s1i + pi * s1r, pr = t;
     }
-  }
-  for (int n = 0; n < 112; n++) {
-    std::memcpy(&g_re[8 * n], &lo_r[4 * n], 4 * sizeof(float)), std::memcpy(&g_re[8 * n + 4], &hi_r[4 * n], 4 * sizeof(float));
-    std::memcpy(&g_im[8 * n], &lo_i[4 * n], 4 * sizeof(float)), std::memcpy(&g_im[8 * n + 4], &hi_i[4 * n], 4 * sizeof(float));
   }
   if (a2)
     for (int n = 0; n < 112; n++) {
@@ -277,7 +275,7 @@ void FrontEnd::push_sync(const cf *y, size_t n, std::vector<EqIn> &out, const cf
 
 void FrontEnd::run(const FrameFn &on_frame) {
   for (;;) {
-    if (!locked_ && !acquire()) return;
+    if (!locked_ && !acquire(on_frame)) return;
     if (locked_) {
       track(on_frame);
       if (locked_) return;  // waiting for samples
@@ -316,7 +314,7 @@ bool FrontEnd::cp_start(uint64_t a, int syms, int &best_i, std::complex<double> 
 }
 
 // cp_start over 200 symbols, then ofdm.symbols' whole-carrier search. True when locked.
-bool FrontEnd::acquire() {
+bool FrontEnd::acquire(const FrameFn &on_frame) {
   const uint64_t need = uint64_t(ACQ_SYMS) * T + N + CP;
   if (ny_ > RING / 2 && acq_from_ < ny_ - RING / 2) acq_from_ = ny_ - RING / 2;  // stale: start from recent samples
   if (ny_ < acq_from_ + need) return false;
@@ -366,16 +364,18 @@ bool FrontEnd::acquire() {
   for (int x = 0; x < ants_; x++) std::fill(h2_sum_[x].begin(), h2_sum_[x].end(), 0.0);
   std::fill(h2_cnt_.begin(), h2_cnt_.end(), 0);
   noise_[0] = noise_[1] = -1;  // none yet
-  eq_event(EqIn::Lock);
+  eq_event(EqIn::Lock, on_frame);
   return true;
 }
 
-void FrontEnd::eq_event(EqIn::Kind k) {
+void FrontEnd::eq_event(EqIn::Kind k, const FrameFn &on_frame) {
   if (eq_out_) eq_out_->emplace_back().kind = k;
-  else eq_apply(k);
+  else eq_apply(k, on_frame);
 }
 
-void FrontEnd::eq_apply(EqIn::Kind k) {
+void FrontEnd::eq_apply(EqIn::Kind k, const FrameFn &on_frame) {
+  if (nano_previewed_) on_frame(nullptr, 0, 0, 0);
+  nano_previewed_ = false;
   last_header_90_ = 0;
   if (k == EqIn::Unlock && in_frame_) dropped_++;
   in_frame_ = false, special_run_ = 0;
@@ -387,9 +387,9 @@ void FrontEnd::eq_apply(EqIn::Kind k) {
   if (k == EqIn::Lock) signal_[0] = signal_[1] = 0;
 }
 
-void FrontEnd::unlock() {
+void FrontEnd::unlock(const FrameFn &on_frame) {
   ++timing_unlocks_;
-  eq_event(EqIn::Unlock);
+  eq_event(EqIn::Unlock, on_frame);
   locked_ = false;
   acq_from_ = uint64_t(std::max(0.0, sym_t_));
 }
@@ -488,14 +488,14 @@ void FrontEnd::track(const FrameFn &on_frame) {
       int at;
       if (cp_start(uint64_t(sym_t_) - 8 * T, 8, at, cw)) {
         if (std::min(at, T - at) > 8) {  // the symbols start somewhere else
-          unlock();
+          unlock(on_frame);
           return;
         }
         have_ref_ = false;  // in place: the next symbol's pilots are the reference (bad_ stays: no carrier step from it)
       }
     }
     if (bad_ >= HOLD) {
-      unlock();
+      unlock(on_frame);
       return;
     }
     // the band, with the ramp and exp(-i (c + g K)) in one turn: exp(i (A + B j)). Straight into the equalizer's
@@ -585,7 +585,7 @@ void FrontEnd::track(const FrameFn &on_frame) {
     // (by the frame count, which the equalizer may bump from another thread, a queue's length late)
     if (const uint64_t f = frames_; f != seen_frames_) seen_frames_ = f, last_frame_sym_ = out ? out - 1 : 0;
     if (out > last_frame_sym_ + NO_FRAME) {
-      unlock();
+      unlock(on_frame);
       return;
     }
   }
@@ -602,7 +602,7 @@ void FrontEnd::equalize(std::vector<EqIn> &&batch, const FrameFn &on_frame, std:
 
 // One EqIn: its band is noted for later, and the symbol look_ before it equalized with the sums it brings.
 void FrontEnd::equalize_in(const EqIn &in, const FrameFn &on_frame) {
-  if (in.kind != EqIn::Symbol) return eq_apply(in.kind);
+  if (in.kind != EqIn::Symbol) return eq_apply(in.kind, on_frame);
   seen_[in.sym % seen_.size()] = {&in, in.sym};
   if (in.sym < uint64_t(look_)) return;
   const uint64_t s = in.sym - look_;
@@ -612,8 +612,13 @@ void FrontEnd::equalize_in(const EqIn &in, const FrameFn &on_frame) {
   const double t0 = now();
   const int rows = equalize_symbol(s, then.in->band, in.ph, in.h2r, in.h2i, in.cnt, in.ants == 2 ? &sec : nullptr);
   prof_.equalize += now() - t0;
-  if (rows) on_frame(cells_.data(), n_cells_, row_out_, rows);
-  if (rows) row_out_ = rows;
+  if (rows < 0) {
+    on_frame(nullptr, 0, 0, 0);
+    nano_previewed_ = false;
+  } else if (rows) {
+    on_frame(cells_.data(), n_cells_, row_out_, rows);
+    row_out_ = rows;
+  }
 }
 
 int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h2r, const float *h2i, const float *cnt, const SecondIn *sec) {
@@ -709,7 +714,7 @@ int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h
   // status's evm)
   // (no branches, the masks as 0 / 1 multipliers, so it vectorises; the error to the nearest level +-0.447 or
   // +-0.894 is |x| minus the level of |x|, the same square as the signed form)
-  float innerf = 0, err = 0, cross = 0, power = 0;
+  float innerf = 0, err = 0, axis_diff = 0, magnitude = 0;
   for (int half = 0; half < 2; half++) {
     const float k = sc[half];
     for (int j = half ? mid : b0; j < (half ? end : mid); j++) {
@@ -717,8 +722,8 @@ int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h
       const float ar = std::abs(re), ai = std::abs(im);
       const float mask = LAY.all_data_f[j];
       if (nano_540p90_) {
-        cross += mask * (ar * ai);
-        power += mask * (re * re + im * im);
+        axis_diff += mask * std::abs(ar - ai);
+        magnitude += mask * (ar + ai);
       } else {
         innerf += mask * float((re > -0.67f) & (re <= 0.67f) & (im > -0.67f) & (im <= 0.67f));
       }
@@ -728,10 +733,9 @@ int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h
   }
   const int na = LAY.n_all_data;
   const float share = innerf / na;
-  // Nano 90 header and marker carriers cluster on the I and Q axes, while
-  // picture carriers have energy on both axes. The cross term separates
-  // them even when noise pushes headers across the inner-point threshold.
-  bool picture = cross > 0.30f * power;
+  // Nano 90 headers and markers cluster on the axes, so one component tends to dominate.
+  // Picture cells have both components. Normalize by their sum to cancel changes in symbol amplitude.
+  bool picture = axis_diff < 0.43f * magnitude;
   if (!nano_540p90_) {
     inner_[s % INNER_WIN] = share;
     if (s % INNER_EVERY == 0) {
@@ -741,18 +745,16 @@ int FrontEnd::equalize_symbol(uint64_t s, const cf *band, int ph, const float *h
       inner_mid_ = m[INNER_WIN / 2];
     }
     picture = share >= std::clamp(1.5f * inner_mid_ - INNER_CLEAN, INNER_MIN, INNER_MAX);
-  } else if (power == 0) {
+  } else if (magnitude == 0) {
     special_run_ = 0;
-    dropped_ += in_frame_;
-    in_frame_ = false;
-    return 0;
+    return in_frame_ ? reject_nano90() : 0;
   }
   if (picture) {  // ofdm.py's constellation error: symbols with inner-ring points
     const double e = double(err) / na, a = evm_acc_;
     evm_acc_ = a >= 0 ? a + (e - a) / 256 : e;
   }
 
-  if (nano_540p90_) return frame_nano90(s, picture, ph, sc);
+  if (nano_540p90_) return frame_nano90(s, picture, ph, sc, err / na);
 
   // frames: ofdm.frame_starts (a run of 13 QPSK-like symbols, the frame starts 3 before it), then the picture
   // symbols' cells, thumb.picture_symbols / stream_bits
@@ -828,12 +830,18 @@ void FrontEnd::append_picture_cells(int ph, const float sc[2], size_t limit) {
   // decisions (ofdm.decide) as the four stream bits of thumb.stream_bits, XORed with the pattern, for every
   // carrier (no branches: vectorises); then this phase's data cells of them, from the highest carrier down
   uint8_t c[N];
+  const bool mark_uncertain = nano_540p90_ && nano_chroma_repair_ && evm_acc_ > 0.01258925;  // -19 dB
   const uint8_t *gx = LAY.gx[ph];
   for (int half = 0; half < 2; half++) {
     const float k = sc[half];
     for (int j = half ? mid : B0; j < (half ? end : mid); j++) {
       const float re = z[2 * j] * k, im = z[2 * j + 1] * k;
       c[j] = uint8_t((re > 0) | (im > 0) << 1 | ((re <= -0.67f) | (re > 0.67f)) << 2 | ((im <= -0.67f) | (im > 0.67f)) << 3) ^ gx[j];
+      if (mark_uncertain) {
+        const float ar = std::abs(re), ai = std::abs(im);
+        c[j] |= uint8_t(((ar < 0.18f) | (ai < 0.18f) << 1 |
+                         (std::abs(ar - 0.67f) < 0.075f) << 2 | (std::abs(ai - 0.67f) < 0.075f) << 3) << 4);
+      }
     }
   }
   const uint16_t *at = LAY.cell[ph];
@@ -853,10 +861,16 @@ void FrontEnd::append_picture_cells(int ph, const float sc[2], size_t limit) {
   n_cells_ += n;
 }
 
+int FrontEnd::reject_nano90() {
+  in_frame_ = false;
+  ++dropped_;
+  return nano_previewed_ ? -1 : 0;
+}
+
 // R1 Nano 90 captures have a 35- or 36-symbol header run and picture markers
 // between headers. A frame's last picture symbol can lie just before the next
 // header even when it belongs to the next 284/285-symbol interval.
-int FrontEnd::frame_nano90(uint64_t sym, bool picture, int ph, const float sc[2]) {
+int FrontEnd::frame_nano90(uint64_t sym, bool picture, int ph, const float sc[2], float error) {
   constexpr int header_min = 28;
   constexpr uint64_t frame_symbols = 284;
   if (!picture) {
@@ -868,11 +882,9 @@ int FrontEnd::frame_nano90(uint64_t sym, bool picture, int ph, const float sc[2]
     }
     last_header_90_ = sym;
     if (!in_frame_) return 0;
+    if (n_cells_ < NANO90_CELLS - 824) return reject_nano90();
     in_frame_ = false;
-    if (n_cells_ < NANO90_CELLS - 824) {
-      ++dropped_;
-      return 0;
-    }
+    nano_previewed_ = false;
     ++frames_;
     return NANO90_ROWS;
   }
@@ -881,18 +893,35 @@ int FrontEnd::frame_nano90(uint64_t sym, bool picture, int ph, const float sc[2]
     frame_start_ = sym;
     n_cells_ = 0;
     row_out_ = 0;
+    frame_syms_ = frame_bad_ = 0;
+    const double evm = evm_acc_;
+    nano_preview_ok_ = nano_progressive_ && evm >= 0 && evm <= NANO_PREVIEW_ERROR;
   }
   special_run_ = 0;
   if (!in_frame_) return 0;
-  if (sym - frame_start_ >= frame_symbols) {
-    in_frame_ = false;
-    ++dropped_;
+  if (sym - frame_start_ >= frame_symbols) return reject_nano90();
+  append_picture_cells(ph, sc, NANO90_CELLS);
+  if (n_cells_ < NANO90_CELLS) {
+    constexpr size_t row_cells = NANO90_CELLS / (NANO90_ROWS - 1);
+    const int next = row_out_ + NANO90_PREVIEW_ROWS;
+    if (nano_preview_ok_ && next <= 2 * NANO90_PREVIEW_ROWS) {
+      ++frame_syms_;
+      frame_bad_ += error > NANO_PREVIEW_ERROR;
+      if (n_cells_ >= row_cells * next) {
+        // A brief fade can leave the long EVM average healthy. Also require this prefix and its last symbol.
+        if (10 * frame_bad_ <= frame_syms_ && error <= NANO_PREVIEW_ERROR && evm_acc_ <= NANO_PREVIEW_ERROR) {
+          nano_previewed_ = true;
+          return next;
+        }
+        nano_preview_ok_ = false;
+      }
+    }
+    if (row_out_ == 0 && strip_rows_ > 0 && n_cells_ >= row_cells * strip_rows_) return strip_rows_;
     return 0;
   }
-  append_picture_cells(ph, sc, NANO90_CELLS);
-  if (n_cells_ < NANO90_CELLS) return 0;
   // A complete picture can go out immediately, even if the next header fades.
   in_frame_ = false;
+  nano_previewed_ = false;
   ++frames_;
   return NANO90_ROWS;
 }

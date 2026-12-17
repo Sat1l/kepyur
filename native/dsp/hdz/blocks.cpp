@@ -234,13 +234,48 @@ void decode_frame(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, Profile *
 
 namespace {
 
-template <int W, int H, int Y_CELLS, int C_CELLS>
+template <int W, int CW>
+void filter_chroma(const float (&luma)[8][W], const float (&cb)[8][CW], const float (&cr)[8][CW],
+                   float (&filtered_cb)[8][CW], float (&filtered_cr)[8][CW], int lines) {
+  float guide[8][CW];
+  for (int y = 0; y < lines; ++y)
+    for (int x = 0; x < CW; ++x)
+      guide[y][x] = W == CW ? luma[y][x] : (luma[y][2 * x] + luma[y][2 * x + 1]) * 0.5f;
+
+  for (int y = 0; y < lines; ++y) {
+    const int top = std::max(y - 1, 0), bottom = std::min(y + 1, lines - 1);
+    const auto filter = [&](int x, int left, int right) {
+      const float b = cb[y][x], r = cr[y][x], light = guide[y][x];
+      float db = 0, dr = 0;
+      const auto accumulate = [&](int ny, int nx) {
+        const float u = cb[ny][nx] - b, v = cr[ny][nx] - r;
+        const float dy = std::abs(guide[ny][nx] - light) * (1.0f / 18);
+        const float dc = std::max(std::abs(u), std::abs(v)) * (1.0f / 32);
+        const float weight = std::max(0.0f, 1.0f - std::max(dy, dc));
+        db += weight * u;
+        dr += weight * v;
+      };
+      accumulate(y, left);
+      accumulate(y, right);
+      accumulate(top, x);
+      accumulate(bottom, x);
+      // Rejected weight stays on the center. Only chroma changes, before RGB conversion.
+      filtered_cb[y][x] = b + 0.20f * db;
+      filtered_cr[y][x] = r + 0.20f * dr;
+    };
+    filter(0, 0, 1);
+    for (int x = 1; x < CW - 1; ++x) filter(x, x - 1, x + 1);
+    filter(CW - 1, CW - 2, CW - 1);
+  }
+}
+
+template <int W, int H, int Y_CELLS, int C_CELLS, bool DENOISE = false>
 void decode_grid(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, int row1, Profile *prof) {
   constexpr int UNITS = W / 16, UNIT = 2 * (Y_CELLS + C_CELLS);
 #if defined(__aarch64__)
   constexpr int CHROMA_W = 8;   // Duplicate chroma as it enters the colour conversion.
 #else
-  constexpr int CHROMA_W = 16;  // Full-width arrays keep the portable conversion vectorizable.
+  constexpr int CHROMA_W = DENOISE ? 8 : 16;  // Use native chroma resolution for the filter.
 #endif
   constexpr int CHROMA_STRIDE = CHROMA_W * UNITS;
   uint8_t pad[UNIT];
@@ -269,6 +304,14 @@ void decode_grid(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, 
     }
     const double t1 = prof ? now() : 0;
     const int lines = H % 8 ? std::min(8, H - 8 * r) : 8;
+    const float (*cb_rows)[CHROMA_STRIDE] = Cb, (*cr_rows)[CHROMA_STRIDE] = Cr;
+    float clean_cb[8][CHROMA_STRIDE], clean_cr[8][CHROMA_STRIDE];
+    if constexpr (DENOISE) {
+      // Work inside the reconstructed eight-line row so the next row is never needed.
+      filter_chroma(Y, Cb, Cr, clean_cb, clean_cr, lines);
+      cb_rows = clean_cb;
+      cr_rows = clean_cr;
+    }
     for (int i = 0; i < lines; i++) {
       uint8_t *p = rgbx + (size_t(r) * 8 + i) * W * 4;
 #if defined(__aarch64__)
@@ -280,9 +323,9 @@ void decode_grid(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, 
       for (int x = 0; x < W; x += 8) {
         const auto l0 = vaddq_f32(vld1q_f32(Y[i] + x), vdupq_n_f32(128.0f));
         const auto l1 = vaddq_f32(vld1q_f32(Y[i] + x + 4), vdupq_n_f32(128.0f));
-        const auto cb = vld1q_f32(Cb[i] + x / 2);
+        const auto cb = vld1q_f32(cb_rows[i] + x / 2);
         const auto cb0 = vzip1q_f32(cb, cb), cb1 = vzip2q_f32(cb, cb);
-        const auto cr = vld1q_f32(Cr[i] + x / 2);
+        const auto cr = vld1q_f32(cr_rows[i] + x / 2);
         const auto cr0 = vzip1q_f32(cr, cr), cr1 = vzip2q_f32(cr, cr);
         // Match the multiply-add order of the vectorized portable conversion.
         const auto red = quantize(vfmaq_n_f32(l0, cr0, 1.402f), vfmaq_n_f32(l1, cr1, 1.402f));
@@ -294,7 +337,8 @@ void decode_grid(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, 
       }
 #else
       for (int x = 0; x < W; x++) {
-        const float L = 128 + Y[i][x], cb = Cb[i][x], cr = Cr[i][x];  // three straight arrays: the loop vectorises
+        const int c = DENOISE ? x / 2 : x;
+        const float L = 128 + Y[i][x], cb = cb_rows[i][c], cr = cr_rows[i][c];
         const uint32_t px = uint32_t(clip(L + 1.402f * cr)) | uint32_t(clip(L - 0.344f * cb - 0.714f * cr)) << 8 |
                             uint32_t(clip(L + 1.772f * cb)) << 16 | 0xffu << 24;
         // R, G, B, 255 in memory order (little-endian). The builtin, not std::memcpy: Android builds define
@@ -320,8 +364,100 @@ const PictureLayout NANO_720P60 = picture_layout<960, 720, 20, 8>();
 const PictureLayout NANO_540P90 = picture_layout<720, 540, 23, 10>();
 const PictureLayout NANO_540P60 = picture_layout<720, 540, 22, 9>();
 
+void decode_nano90_denoised_rows(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, int row1, Profile *prof) {
+  decode_grid<720, 540, 23, 10, true>(cells, n_cells, rgbx, row0, row1, prof);
+}
+
 void decode_rows(const uint8_t *cells, size_t n_cells, uint8_t *rgbx, int row0, int row1, Profile *prof) {
   decode_grid<W, H, 22, 9>(cells, std::min(n_cells, STREAM), rgbx, row0, row1, prof);
+}
+
+namespace {
+
+bool uncertain_chroma_dc(const uint8_t *cells, int code) {
+  const auto uncertain = [&](int bit) { return (cells[bit / 2] >> (4 + bit % 2)) & 1; };
+  for (int bit = 0; bit < 5; ++bit)
+    if (uncertain(bit)) return true;
+  if (code && uncertain(10)) return true;
+  for (int bit = 14; bit < 14 + LUMA_TAB[code].L; ++bit)
+    if (uncertain(bit)) return true;
+  return false;
+}
+
+float chroma_dc(const Bits &bits, int code) {
+  const BitWindow g = bits.from(10);
+  return g.signed_value(0, g.number(4, LUMA_TAB[code].L)) * (CDC_STEP * 127.0f / 1920);
+}
+
+float luma_at(const uint8_t *p) { return 0.299f * p[0] + 0.587f * p[1] + 0.114f * p[2]; }
+
+}  // namespace
+
+bool repair_nano_chroma(const uint8_t *cells, size_t n_cells, const uint8_t *current, const uint8_t *previous,
+                        std::vector<uint8_t> &output) {
+  constexpr int width = 720, height = 540, y_cells = 23, c_cells = 10;
+  constexpr int unit = 2 * (y_cells + c_cells), units = width / 16, row_cells = unit * units;
+  constexpr int stride = width * 4, rows = height / 8;
+  const int full_rows = int(std::min<size_t>(rows, n_cells / row_cells));
+  bool repaired = false;
+  for (int r = 0; r < full_rows; ++r) {
+    for (int u = 1; u < units - 1; ++u) {
+      const auto *c = cells + r * row_cells + u * unit + 2 * y_cells;
+      float target[2]{};
+      bool candidate[2]{};
+      for (int ch = 0; ch < 2; ++ch) {
+        const auto *p = c + c_cells * ch;
+        if (!((p[0] | p[1] | (p[2] & 16) | p[5] | p[7] | p[8] | p[9]) & 0x30)) continue;
+        const auto bits = block_bits<c_cells>(p);
+        const int code = bits.num(0, 5);
+        if (!uncertain_chroma_dc(p, code)) continue;
+        const Bits left = block_bits<c_cells>(p - unit), right = block_bits<c_cells>(p + unit);
+        const float a = chroma_dc(left, left.num(0, 5)), b = chroma_dc(right, right.num(0, 5));
+        target[ch] = (a + b) * 0.5f;
+        candidate[ch] = std::abs(a - b) <= 20 && std::abs(chroma_dc(bits, code) - target[ch]) >= 30;
+      }
+      if (!candidate[0] && !candidate[1]) continue;
+
+      const int at = r * 8 * stride + u * 16 * 4;
+      float movement = 0, left_edge = 0, right_edge = 0, old_cb = 0, old_cr = 0;
+      for (int y = 0; y < 8; ++y) {
+        const auto *p = current + at + y * stride;
+        const auto *q = previous + at + y * stride;
+        left_edge += std::abs(luma_at(p - 4) - luma_at(p));
+        right_edge += std::abs(luma_at(p + 15 * 4) - luma_at(p + 16 * 4));
+        for (int x = 0; x < 16; x += 2) {
+          const float old_y = luma_at(q + x * 4);
+          movement += std::abs(luma_at(p + x * 4) - old_y);
+          old_cb += (q[x * 4 + 2] - old_y) / 1.772f;
+          old_cr += (q[x * 4] - old_y) / 1.402f;
+        }
+      }
+      if (movement > 12 * 64 || std::max(left_edge, right_edge) > 28 * 8) continue;
+      const float old[2] = {old_cb / 64, old_cr / 64};
+      for (int ch = 0; ch < 2; ++ch)
+        candidate[ch] &= std::abs(old[ch] - target[ch]) <= 16;
+      if (!candidate[0] && !candidate[1]) continue;
+
+      if (!repaired) {
+        output.assign(current, current + stride * height);
+        repaired = true;
+      }
+      for (int y = 0; y < 8; ++y) {
+        for (int x = 0; x < 16; ++x) {
+          const auto *p = current + at + y * stride + x * 4;
+          auto *q = output.data() + at + y * stride + x * 4;
+          const float light = luma_at(p);
+          const float cb = (p[2] - light) / 1.772f, cr = (p[0] - light) / 1.402f;
+          const float db = candidate[0] ? std::clamp(cb, target[0] - 10, target[0] + 10) - cb : 0;
+          const float dr = candidate[1] ? std::clamp(cr, target[1] - 10, target[1] + 10) - cr : 0;
+          q[0] = uint8_t(std::clamp(p[0] + 1.402f * dr + 0.5f, 0.0f, 255.0f));
+          q[1] = uint8_t(std::clamp(p[1] - 0.344f * db - 0.714f * dr + 0.5f, 0.0f, 255.0f));
+          q[2] = uint8_t(std::clamp(p[2] + 1.772f * db + 0.5f, 0.0f, 255.0f));
+        }
+      }
+    }
+  }
+  return repaired;
 }
 
 }  // namespace hdz
